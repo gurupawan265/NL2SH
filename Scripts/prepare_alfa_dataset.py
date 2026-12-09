@@ -53,9 +53,12 @@ FILE_MODIFY_PATTERN = re.compile(
 
 
 def normalize_nl(text: str) -> str:
-    """Normalize natural-language instruction for overlap & near-duplicate detection."""
+    """
+    Normalize natural-language instruction for overlap & near-duplicate detection.
+    Preserves shell-pattern symbols (*, ~, -) so distinct glob/flag instructions do not collide.
+    """
     lowered = text.strip().lower()
-    no_punct = re.sub(r"[^\w\s]", " ", lowered)
+    no_punct = re.sub(r"[^\w\s*~-]", " ", lowered)
     return " ".join(no_punct.split())
 
 
@@ -527,30 +530,47 @@ def process_dataset(
     else:
         clean_records = clean_candidates
 
-    # Deterministic order before grouped train/val split
+    # Deterministic order before stratified grouped train/val split
     clean_records.sort(key=lambda r: r["source_row"])
 
-    # Grouped Train / Validation Splitting to prevent leakage
+    # Stratified Grouped Train / Validation Splitting:
+    # 1. Keep abstract_task_pattern groups intact to prevent near-duplicate leakage.
+    # 2. Stratify by command_category so train and val preserve matching category proportions.
     pattern_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for rec in clean_records:
         pattern_groups[rec["task_pattern"]].append(rec)
 
-    group_keys = sorted(pattern_groups.keys())
-    random.shuffle(group_keys)
+    cat_to_group_keys: Dict[str, List[str]] = defaultdict(list)
+    for key, group in pattern_groups.items():
+        # Every record in a task_pattern shares the same primary binary -> same command_category
+        cat = group[0]["command_category"]
+        cat_to_group_keys[cat].append(key)
 
     train_records: List[Dict[str, Any]] = []
     val_records: List[Dict[str, Any]] = []
 
-    target_val_count = int(len(clean_records) * val_ratio)
-    current_val_count = 0
+    for cat in sorted(cat_to_group_keys.keys()):
+        keys = sorted(cat_to_group_keys[cat])
+        random.shuffle(keys)
 
-    for key in group_keys:
-        group = pattern_groups[key]
-        if current_val_count + len(group) <= target_val_count or current_val_count == 0:
-            val_records.extend(group)
-            current_val_count += len(group)
-        else:
-            train_records.extend(group)
+        cat_total = sum(len(pattern_groups[k]) for k in keys)
+        cat_target_val = round(cat_total * val_ratio)
+        cat_val_count = 0
+
+        for key in keys:
+            group = pattern_groups[key]
+            if cat_target_val > 0 and (
+                cat_val_count + len(group) <= cat_target_val
+                or (cat_val_count == 0 and len(group) < cat_total)
+            ):
+                val_records.extend(group)
+                cat_val_count += len(group)
+            else:
+                train_records.extend(group)
+
+    # Sort splits deterministically by source_row before assigning sequential IDs
+    train_records.sort(key=lambda r: r["source_row"])
+    val_records.sort(key=lambda r: r["source_row"])
 
     # Assign sequential record_ids
     for i, r in enumerate(train_records, start=1):

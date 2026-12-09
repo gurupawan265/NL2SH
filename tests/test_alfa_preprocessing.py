@@ -115,8 +115,43 @@ def test_complete_accounting_of_raw_records():
 
     total_accounted = n_train + n_val + n_quarantine + n_removed
     assert total_accounted == 40639, f"Total accounted {total_accounted} != 40639 raw records!"
-    assert n_train == 18743, f"Expected 18743 clean train records, got {n_train}"
-    assert n_val == 2082, f"Expected 2082 clean val records, got {n_val}"
+    assert n_train == 18747, f"Expected 18747 clean train records, got {n_train}"
+    assert n_val == 2081, f"Expected 2081 clean val records, got {n_val}"
+
+
+def test_normalize_nl_preserves_shell_symbols():
+    """Regression test: normalize_nl must preserve *, ~, - while normalizing case/punctuation."""
+    from Scripts.prepare_alfa_dataset import normalize_nl
+
+    # Two wildcard examples identified in audit must remain distinct
+    w1 = normalize_nl("Find all '*~' files under current directory")
+    w2 = normalize_nl("Find all *-* files under current directory")
+    assert w1 != w2
+    assert "*~" in w1
+    assert "*-*" in w2
+
+    # Flag differences must remain distinct
+    assert normalize_nl("Delete files with -r flag") != normalize_nl("Delete files with -f flag")
+
+    # Punctuation/case-only differences still normalize identically for leak detection
+    assert normalize_nl('Print "Hello, world!"') == normalize_nl("Print hello world")
+
+
+def test_stratified_category_balance():
+    """Verify stratified grouped split keeps command_category proportions aligned between train and val."""
+    from collections import Counter
+
+    with open(TRAIN_FILE, "r", encoding="utf-8") as f:
+        train_cats = Counter(json.loads(line)["command_category"] for line in f if line.strip())
+    with open(VAL_FILE, "r", encoding="utf-8") as f:
+        val_cats = Counter(json.loads(line)["command_category"] for line in f if line.strip())
+
+    train_total = sum(train_cats.values())
+    val_total = sum(val_cats.values())
+    for cat in VALID_CATEGORIES:
+        t_pct = train_cats[cat] / train_total * 100
+        v_pct = val_cats[cat] / val_total * 100
+        assert abs(t_pct - v_pct) < 0.25, f"Category '{cat}' skewed: train={t_pct:.2f}%, val={v_pct:.2f}%"
 
 
 def test_no_test_set_overlap_and_find_cap():
@@ -204,6 +239,26 @@ def test_no_prompt_leakage_between_train_and_val():
 
     overlap = train_prompts.intersection(val_prompts)
     assert not overlap, f"Train and validation have {len(overlap)} overlapping instructions!"
+
+
+def test_no_task_pattern_overlap_between_train_and_val():
+    """Verify grouped split integrity: no abstract_task_pattern appears in both train and val."""
+    from Scripts.prepare_alfa_dataset import abstract_task_pattern
+
+    with open(TRAIN_FILE, "r", encoding="utf-8") as f:
+        train_patterns = {
+            abstract_task_pattern(rec["instruction"], rec["command"])
+            for rec in (json.loads(line) for line in f if line.strip())
+        }
+
+    with open(VAL_FILE, "r", encoding="utf-8") as f:
+        val_patterns = {
+            abstract_task_pattern(rec["instruction"], rec["command"])
+            for rec in (json.loads(line) for line in f if line.strip())
+        }
+
+    overlap = train_patterns.intersection(val_patterns)
+    assert not overlap, f"Train and validation share {len(overlap)} task_pattern groups!"
 
 
 def test_quarantined_and_removed_records_have_reasons():

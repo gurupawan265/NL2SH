@@ -92,9 +92,9 @@ def test_sft_dataset_rejects_alfa_test_csv():
 def test_sft_dataset_counts_and_zero_leakage():
     """Verify clean dataset counts and confirm zero overlap between train and validation."""
     stats = get_dataset_statistics("data/processed/train.jsonl", "data/processed/val.jsonl")
-    assert stats["train_count"] == 18743
-    assert stats["val_count"] == 2082
-    assert stats["total_clean_samples"] == 20825
+    assert stats["train_count"] == 18747
+    assert stats["val_count"] == 2081
+    assert stats["total_clean_samples"] == 20828
     # 100% strict zero leakage between train and val
     assert stats["train_val_overlap_count"] == 0
 
