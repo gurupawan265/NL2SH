@@ -115,8 +115,32 @@ def test_complete_accounting_of_raw_records():
 
     total_accounted = n_train + n_val + n_quarantine + n_removed
     assert total_accounted == 40639, f"Total accounted {total_accounted} != 40639 raw records!"
-    assert n_train > 25000, f"Clean train size {n_train} lower than expected"
-    assert n_val > 2500, f"Clean val size {n_val} lower than expected"
+    assert n_train == 18743, f"Expected 18743 clean train records, got {n_train}"
+    assert n_val == 2082, f"Expected 2082 clean val records, got {n_val}"
+
+
+def test_no_test_set_overlap_and_find_cap():
+    """Verify zero exact/normalized-NL overlap with alfa_test.csv and <=15% find share."""
+    from Scripts.prepare_alfa_dataset import extract_primary_binary, normalize_nl
+
+    with open(RAW_TEST_FILE, "r", encoding="utf-8") as f:
+        test_rows = list(csv.DictReader(f))
+    test_exact = {r["nl"].strip().lower() for r in test_rows}
+    test_norm = {normalize_nl(r["nl"]) for r in test_rows}
+
+    all_clean = []
+    for filepath in [TRAIN_FILE, VAL_FILE]:
+        with open(filepath, "r", encoding="utf-8") as f:
+            all_clean.extend(json.loads(line) for line in f if line.strip())
+
+    clean_exact = {r["instruction"].strip().lower() for r in all_clean}
+    clean_norm = {normalize_nl(r["instruction"]) for r in all_clean}
+    assert not (clean_exact & test_exact), "Exact NL overlap with alfa_test.csv!"
+    assert not (clean_norm & test_norm), "Normalized NL overlap with alfa_test.csv!"
+
+    find_count = sum(1 for r in all_clean if extract_primary_binary(r["command"]) == "find")
+    find_ratio = find_count / len(all_clean)
+    assert find_ratio <= 0.151, f"find ratio {find_ratio:.4f} exceeds 15% cap"
 
 
 def test_schema_compliance_of_clean_splits():

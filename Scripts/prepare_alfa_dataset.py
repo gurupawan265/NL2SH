@@ -52,11 +52,99 @@ FILE_MODIFY_PATTERN = re.compile(
 )
 
 
+def normalize_nl(text: str) -> str:
+    """Normalize natural-language instruction for overlap & near-duplicate detection."""
+    lowered = text.strip().lower()
+    no_punct = re.sub(r"[^\w\s]", " ", lowered)
+    return " ".join(no_punct.split())
+
+
 def extract_primary_binary(command: str) -> str:
     """Extract the primary executable binary from a shell command string."""
     c = re.sub(r"^\s*sudo\s+", "", command.strip(), flags=re.IGNORECASE)
     tokens = re.split(r"[\s|;&]+", c)
     return tokens[0].lower() if tokens and tokens[0] else ""
+
+
+def clean_backticks(command: str) -> Tuple[str, Optional[str], Optional[str]]:
+    """
+    Review and normalize backticks in a shell command.
+    Returns (cleaned_cmd, normalization_tag, error_reason).
+
+    Criteria:
+    1. Reject triple-backtick markdown fences (```).
+    2. Strip outer markdown inline backticks wrapping the whole command (`...`).
+    3. Outside single-quoted literals, convert paired legacy backtick substitutions
+       (`subcmd`) into POSIX/Bash $(subcmd) syntax.
+    4. Reject commands with unbalanced backticks outside single quotes.
+    """
+    cmd = command.strip()
+    if "```" in cmd:
+        return cmd, None, "malformed_backtick_triple_fence"
+
+    norm_tag: Optional[str] = None
+    if cmd.startswith("`") and cmd.endswith("`") and cmd.count("`") == 2 and len(cmd) > 2:
+        cmd = cmd[1:-1].strip()
+        norm_tag = "outer_inline_backticks_stripped"
+
+    if "`" not in cmd:
+        return cmd, norm_tag, None
+
+    # Walk character-by-character respecting single quotes and backslash escapes
+    out: List[str] = []
+    i = 0
+    in_single = False
+    in_double = False
+    converted_sub = False
+    n = len(cmd)
+
+    while i < n:
+        ch = cmd[i]
+        if ch == "\\" and not in_single and i + 1 < n:
+            out.append(ch)
+            out.append(cmd[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "`" and not in_single:
+            # Find matching closing unescaped backtick
+            j = i + 1
+            sub_chars: List[str] = []
+            closed = False
+            while j < n:
+                if cmd[j] == "\\" and j + 1 < n:
+                    sub_chars.append(cmd[j + 1] if cmd[j + 1] == "`" else cmd[j : j + 2])
+                    j += 2
+                    continue
+                if cmd[j] == "`":
+                    closed = True
+                    break
+                sub_chars.append(cmd[j])
+                j += 1
+            if not closed:
+                return cmd, None, "unbalanced_backtick_substitution"
+            inner = "".join(sub_chars).strip()
+            if not inner:
+                return cmd, None, "empty_backtick_substitution"
+            out.append(f"$({inner})")
+            converted_sub = True
+            i = j + 1
+            continue
+        out.append(ch)
+        i += 1
+
+    if converted_sub:
+        norm_tag = f"{norm_tag}+backtick_to_dollar_paren" if norm_tag else "backtick_to_dollar_paren"
+    return "".join(out), norm_tag, None
 
 
 def determine_command_category(command: str) -> str:
@@ -118,17 +206,29 @@ def abstract_task_pattern(instruction: str, command: str) -> str:
 
 def process_dataset(
     raw_train_csv: str = "data/raw/alfa_train.csv",
+    raw_test_csv: str = "data/raw/alfa_test.csv",
     output_dir: str = "data/processed",
     val_ratio: float = 0.10,
-    random_seed: int = 42
+    random_seed: int = 42,
+    max_find_ratio: float = 0.15,
+    max_shuf_records: int = 50,
 ) -> Dict[str, Any]:
-    """Execute the full cleaning and normalization pipeline."""
+    """Execute the full cleaning, de-biasing, leak-checking, and normalization pipeline."""
     random.seed(random_seed)
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
     if not os.path.exists(raw_train_csv):
         raise FileNotFoundError(f"Raw ALFA training file not found at: {raw_train_csv}")
+    if not os.path.exists(raw_test_csv):
+        raise FileNotFoundError(f"Raw ALFA test file not found at: {raw_test_csv}")
+
+    # Load holdout test instructions strictly for leak exclusion (never used in training)
+    with open(raw_test_csv, "r", encoding="utf-8") as f:
+        test_reader = csv.DictReader(f)
+        test_rows = list(test_reader)
+    test_exact_lower: Set[str] = {r["nl"].strip().lower() for r in test_rows if r.get("nl")}
+    test_normalized: Set[str] = {normalize_nl(r["nl"]) for r in test_rows if r.get("nl")}
 
     with open(raw_train_csv, "r", encoding="utf-8") as f:
         reader = csv.reader(f)
@@ -156,12 +256,15 @@ def process_dataset(
 
     removed_records: List[Dict[str, Any]] = []
     quarantined_records: List[Dict[str, Any]] = []
-    clean_records: List[Dict[str, Any]] = []
+    clean_candidates: List[Dict[str, Any]] = []
 
     seen_pairs: Set[Tuple[str, str]] = set()
-
-    # Track template frequency for find capping
+    seen_norm_nl: Set[str] = set()
     find_sig_counts: Counter[str] = Counter()
+    shuf_kept_count = 0
+    normalization_counts: Counter[str] = Counter()
+
+    SHUF_INTENT_PATTERN = re.compile(r"\b(random|randomly|shuffle|shuf|sample|sampling|arbitrary)\b", re.IGNORECASE)
 
     for idx, (nl_raw, cmd_raw) in enumerate(raw_rows):
         nl = nl_raw.strip()
@@ -190,7 +293,21 @@ def process_dataset(
             })
             continue
 
-        # 3. Shell syntax validity
+        # 3. Backtick review & normalization (must run before shlex & primary-binary checks)
+        cmd, bt_norm_tag, bt_err = clean_backticks(cmd)
+        if bt_err:
+            removed_records.append({
+                "record_id": f"alfa_removed_{len(removed_records)+1:05d}",
+                "source_row": source_row_id,
+                "instruction": nl,
+                "command": cmd,
+                "removal_reason": bt_err
+            })
+            continue
+        if bt_norm_tag:
+            normalization_counts[bt_norm_tag] += 1
+
+        # 4. Shell syntax validity
         try:
             shlex.split(cmd)
         except Exception as exc:
@@ -203,8 +320,7 @@ def process_dataset(
             })
             continue
 
-        # 4. Documentation placeholders:
-        # a) path/to/
+        # 5. Documentation placeholders
         if re.search(r"path/to/", cmd, re.IGNORECASE):
             removed_records.append({
                 "record_id": f"alfa_removed_{len(removed_records)+1:05d}",
@@ -215,7 +331,6 @@ def process_dataset(
             })
             continue
 
-        # b) <...> (documentation angle bracket placeholders)
         if re.search(r"<[^>]+>", cmd):
             removed_records.append({
                 "record_id": f"alfa_removed_{len(removed_records)+1:05d}",
@@ -226,7 +341,6 @@ def process_dataset(
             })
             continue
 
-        # c) standalone ellipsis (...)
         if re.search(r"(?:\s|^)\.\.\.(?:\s|$)", cmd):
             removed_records.append({
                 "record_id": f"alfa_removed_{len(removed_records)+1:05d}",
@@ -237,7 +351,6 @@ def process_dataset(
             })
             continue
 
-        # d) documentation pipe in option syntax: -s|--shell or optionA|optionB
         if re.search(r"--?[a-zA-Z0-9_\-]+\|[a-zA-Z0-9_\-]+", cmd):
             removed_records.append({
                 "record_id": f"alfa_removed_{len(removed_records)+1:05d}",
@@ -248,7 +361,19 @@ def process_dataset(
             })
             continue
 
-        # 5. Quarantine: Concurrently conflicting instructions
+        # 6. Quarantine: Exact or normalized-NL overlap with holdout test set
+        nl_norm = normalize_nl(nl)
+        if nl.lower() in test_exact_lower or nl_norm in test_normalized:
+            quarantined_records.append({
+                "record_id": f"alfa_quarantine_{len(quarantined_records)+1:05d}",
+                "source_row": source_row_id,
+                "instruction": nl,
+                "command": cmd,
+                "quarantine_reason": "test_set_instruction_overlap"
+            })
+            continue
+
+        # 7. Quarantine: Concurrently conflicting instructions
         if nl.lower() in conflicting_instructions:
             quarantined_records.append({
                 "record_id": f"alfa_quarantine_{len(quarantined_records)+1:05d}",
@@ -259,7 +384,7 @@ def process_dataset(
             })
             continue
 
-        # 6. Quarantine: Exact duplicate pair (nl, cmd)
+        # 8. Quarantine: Exact duplicate pair (nl, cmd) and near-duplicate normalized NL
         pair_key = (nl.lower(), cmd)
         if pair_key in seen_pairs:
             quarantined_records.append({
@@ -272,7 +397,18 @@ def process_dataset(
             continue
         seen_pairs.add(pair_key)
 
-        # 7. Quarantine: Privileged commands requiring root/sudo
+        if nl_norm in seen_norm_nl:
+            quarantined_records.append({
+                "record_id": f"alfa_quarantine_{len(quarantined_records)+1:05d}",
+                "source_row": source_row_id,
+                "instruction": nl,
+                "command": cmd,
+                "quarantine_reason": "duplicate_normalized_instruction"
+            })
+            continue
+        seen_norm_nl.add(nl_norm)
+
+        # 9. Quarantine: Privileged commands requiring root/sudo
         requires_privs = bool(PRIVILEGED_PATTERN.search(cmd))
         if requires_privs:
             quarantined_records.append({
@@ -284,7 +420,7 @@ def process_dataset(
             })
             continue
 
-        # 8. Quarantine: Unavailable third-party tools
+        # 10. Quarantine: Unavailable third-party tools
         first_bin = extract_primary_binary(cmd)
         if first_bin in UNAVAILABLE_TOOLS:
             quarantined_records.append({
@@ -296,14 +432,53 @@ def process_dataset(
             })
             continue
 
-        # 9. Find balancing: cap excessive near-duplicate template signatures to max 10
+        # 11. Review & filter low-quality / non-deterministic shuf commands
+        if re.search(r"\bshuf\b", cmd):
+            if "!#" in cmd:
+                removed_records.append({
+                    "record_id": f"alfa_removed_{len(removed_records)+1:05d}",
+                    "source_row": source_row_id,
+                    "instruction": nl,
+                    "command": cmd,
+                    "removal_reason": "synthetic_shuf_artifact"
+                })
+                continue
+            if not SHUF_INTENT_PATTERN.search(nl):
+                quarantined_records.append({
+                    "record_id": f"alfa_quarantine_{len(quarantined_records)+1:05d}",
+                    "source_row": source_row_id,
+                    "instruction": nl,
+                    "command": cmd,
+                    "quarantine_reason": "non_deterministic_unrequested_shuf"
+                })
+                continue
+            if first_bin == "find":
+                quarantined_records.append({
+                    "record_id": f"alfa_quarantine_{len(quarantined_records)+1:05d}",
+                    "source_row": source_row_id,
+                    "instruction": nl,
+                    "command": cmd,
+                    "quarantine_reason": "synthetic_find_shuf_augmentation"
+                })
+                continue
+            if shuf_kept_count >= max_shuf_records:
+                quarantined_records.append({
+                    "record_id": f"alfa_quarantine_{len(quarantined_records)+1:05d}",
+                    "source_row": source_row_id,
+                    "instruction": nl,
+                    "command": cmd,
+                    "quarantine_reason": "excessive_shuf_repetition"
+                })
+                continue
+            shuf_kept_count += 1
+
+        # 12. Find template cap: max 5 per normalized template signature
         if first_bin == "find":
-            # Normalize signature
             c_sig = re.sub(r"\b[a-zA-Z0-9_\-\./]+\.[a-zA-Z0-9]+\b", "<FILE>", cmd)
             c_sig = re.sub(r'"[^"]*"', '"<STR>"', c_sig)
             c_sig = re.sub(r"'[^']*'", "'<STR>'", c_sig)
             c_sig = re.sub(r"\b\d+\b", "<NUM>", c_sig).strip()
-            if find_sig_counts[c_sig] >= 10:
+            if find_sig_counts[c_sig] >= 5:
                 quarantined_records.append({
                     "record_id": f"alfa_quarantine_{len(quarantined_records)+1:05d}",
                     "source_row": source_row_id,
@@ -314,12 +489,12 @@ def process_dataset(
                 continue
             find_sig_counts[c_sig] += 1
 
-        # Record is clean and retained
+        # Record passes initial cleaning
         req_net = bool(NETWORK_PATTERN.search(cmd))
         category = determine_command_category(cmd)
         safety = determine_safety_level(cmd, req_net, False)
 
-        clean_records.append({
+        clean_candidates.append({
             "source_row": source_row_id,
             "instruction": nl,
             "command": cmd,
@@ -331,13 +506,36 @@ def process_dataset(
             "task_pattern": abstract_task_pattern(nl, cmd)
         })
 
+    # 13. Global `find` class-balance cap (<= max_find_ratio, e.g. 15% of final clean set)
+    non_find_records = [r for r in clean_candidates if extract_primary_binary(r["command"]) != "find"]
+    find_records = [r for r in clean_candidates if extract_primary_binary(r["command"]) == "find"]
+
+    max_find_allowed = int(len(non_find_records) * (max_find_ratio / (1.0 - max_find_ratio)))
+    if len(find_records) > max_find_allowed:
+        random.shuffle(find_records)
+        kept_find = find_records[:max_find_allowed]
+        dropped_find = find_records[max_find_allowed:]
+        for r in dropped_find:
+            quarantined_records.append({
+                "record_id": f"alfa_quarantine_{len(quarantined_records)+1:05d}",
+                "source_row": r["source_row"],
+                "instruction": r["instruction"],
+                "command": r["command"],
+                "quarantine_reason": "find_class_balance_cap_15pct"
+            })
+        clean_records = non_find_records + kept_find
+    else:
+        clean_records = clean_candidates
+
+    # Deterministic order before grouped train/val split
+    clean_records.sort(key=lambda r: r["source_row"])
+
     # Grouped Train / Validation Splitting to prevent leakage
-    # Cluster records by task pattern
     pattern_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for rec in clean_records:
         pattern_groups[rec["task_pattern"]].append(rec)
 
-    group_keys = list(pattern_groups.keys())
+    group_keys = sorted(pattern_groups.keys())
     random.shuffle(group_keys)
 
     train_records: List[Dict[str, Any]] = []
@@ -362,6 +560,19 @@ def process_dataset(
     for i, r in enumerate(val_records, start=1):
         r["record_id"] = f"alfa_val_{i:05d}"
         del r["task_pattern"]
+
+    # Hard leak check against official test set & train/val split
+    train_exact = {r["instruction"].strip().lower() for r in train_records}
+    val_exact = {r["instruction"].strip().lower() for r in val_records}
+    train_norm = {normalize_nl(r["instruction"]) for r in train_records}
+    val_norm = {normalize_nl(r["instruction"]) for r in val_records}
+
+    if train_exact & val_exact or train_norm & val_norm:
+        raise RuntimeError("LEAKAGE DETECTED: Overlapping instructions between train and val splits!")
+    if (train_exact | val_exact) & test_exact_lower:
+        raise RuntimeError("LEAKAGE DETECTED: Exact instruction overlap with data/raw/alfa_test.csv!")
+    if (train_norm | val_norm) & test_normalized:
+        raise RuntimeError("LEAKAGE DETECTED: Normalized instruction overlap with data/raw/alfa_test.csv!")
 
     # Write output JSONL files
     train_file = out_path / "train.jsonl"
@@ -398,8 +609,10 @@ def process_dataset(
         "removed_total": len(removed_records),
         "removal_reasons": dict(Counter(r["removal_reason"] for r in removed_records)),
         "quarantine_reasons": dict(Counter(r["quarantine_reason"] for r in quarantined_records)),
+        "normalization_counts": dict(normalization_counts),
         "raw_distribution_top10": raw_dist.most_common(10),
-        "clean_distribution_top10": clean_dist.most_common(10)
+        "clean_distribution_top10": clean_dist.most_common(10),
+        "find_ratio_percent": round(clean_dist["find"] / len(clean_records) * 100, 2) if clean_records else 0.0,
     }
 
     return stats
