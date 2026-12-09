@@ -16,9 +16,9 @@ from typing import Any, Dict, Optional
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from nl2sh.prompts import SFT_SYSTEM_PROMPT, build_sft_messages
 from Training.config import SFTTrainingConfig
 from Training.dataset import (
-    DEFAULT_SYSTEM_PROMPT,
     format_chat_messages,
     format_qwen_text,
     get_dataset_statistics,
@@ -166,6 +166,7 @@ def build_training_pipeline(
         train_file=config.train_file,
         val_file=config.val_file,
         tokenizer=tokenizer,
+        system_prompt=SFT_SYSTEM_PROMPT,
         max_train_samples=max_train_samples,
         max_val_samples=max_val_samples,
     )

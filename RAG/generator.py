@@ -6,17 +6,24 @@ Defines BaseCommandGenerator, MockCommandGenerator for tests, and an optional Ol
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import time
 from typing import Any, Dict, List, Optional
 import urllib.error
 import urllib.request
 
-from .prompt_builder import PromptBuilder, SFT_SYSTEM_PROMPT
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from nl2sh.prompts import SFT_SYSTEM_PROMPT, build_sft_messages
+from .prompt_builder import PromptBuilder
 from .retriever import RetrievalResult
 from .validator import CommandValidator, ValidationResult
 
@@ -120,8 +127,11 @@ class BaseCommandGenerator(ABC):
         """
         doc_ids = [d.doc_id for d in context_documents]
 
-        # 1. Build prompt: allow structured generators to build user content without prepending system prompt
-        if getattr(self, "use_chat_template", False):
+        # 1. Build prompt: plain SFT providers use the raw user instruction directly;
+        # RAG providers (Groq/Ollama/Mock) wrap with reference documentation & system prompt.
+        if getattr(self, "use_plain_sft_prompt", False):
+            prompt = instruction.strip()
+        elif getattr(self, "use_chat_template", False):
             prompt = self.prompt_builder.build_user_prompt(
                 instruction=instruction,
                 context_documents=context_documents,
@@ -456,6 +466,7 @@ class QwenSFTCommandGenerator(BaseCommandGenerator):
             validator=validator,
         )
         self.use_chat_template = True
+        self.use_plain_sft_prompt = True
         self.adapter_path = adapter_path
         self.subfolder = subfolder
         self.device = device
@@ -546,10 +557,10 @@ class QwenSFTCommandGenerator(BaseCommandGenerator):
             inputs = self._tokenizer(prompt, return_tensors="pt")
             inputs = {k: v.to(target_device) if hasattr(v, "to") else v for k, v in inputs.items()}
         else:
-            messages = [
-                {"role": "system", "content": self.prompt_builder.system_prompt},
-                {"role": "user", "content": prompt.strip()},
-            ]
+            messages = build_sft_messages(
+                instruction=prompt,
+                system_prompt=self.prompt_builder.system_prompt,
+            )
             inputs = None
             if hasattr(self._tokenizer, "apply_chat_template"):
                 try:
@@ -560,14 +571,12 @@ class QwenSFTCommandGenerator(BaseCommandGenerator):
                         return_tensors="pt",
                         return_dict=True,
                     )
-                    if isinstance(res, dict) and "input_ids" in res:
+                    if isinstance(res, Mapping) and "input_ids" in res:
                         inputs = res
                 except Exception:
                     inputs = None
 
             if inputs is None:
-                if hasattr(self._tokenizer, "apply_chat_template") and not isinstance(self._tokenizer, type(self._tokenizer)):
-                    pass
                 formatted_prompt = (
                     f"<|im_start|>system\n{self.prompt_builder.system_prompt}<|im_end|>\n"
                     f"<|im_start|>user\n{prompt.strip()}<|im_end|>\n"

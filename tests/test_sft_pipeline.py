@@ -231,17 +231,111 @@ def test_qwen_sft_generator_uses_apply_chat_template():
     assert res.is_valid is True
     assert res.command == "pwd"
 
-    # Assert apply_chat_template was called with correct structured messages
+    # Assert apply_chat_template was called with correct structured messages (no RAG wrapping)
     assert mock_tokenizer.apply_chat_template.called
     call_args = mock_tokenizer.apply_chat_template.call_args
     messages_passed = call_args[0][0]
     assert messages_passed[0]["role"] == "system"
     assert messages_passed[0]["content"] == SFT_SYSTEM_PROMPT
     assert messages_passed[1]["role"] == "user"
-    assert "<USER_TASK>" in messages_passed[1]["content"]
-    assert "Print working directory" in messages_passed[1]["content"]
+    assert messages_passed[1]["content"] == "Print working directory"
+    assert "<USER_TASK>" not in messages_passed[1]["content"]
+    assert "<REFERENCE_DOCUMENTATION>" not in messages_passed[1]["content"]
     # Verify add_generation_prompt=True was requested
     assert call_args[1].get("add_generation_prompt") is True
+
+
+def test_training_and_inference_rendered_prompts_identical(tmp_path):
+    """
+    Verify that training-time (prepare_hf_dataset) and inference-time (QwenSFTCommandGenerator)
+    produce identical rendered ChatML prompt prefixes for the exact same instruction.
+    """
+    import torch
+    from nl2sh.prompts import SFT_SYSTEM_PROMPT, build_sft_messages
+    from RAG.generator import MockCommandGenerator
+
+    instruction = "Find all .py files in /workspace modified in the last 2 days"
+    target_cmd = "find /workspace -type f -name '*.py' -mtime -2"
+
+    # Deterministic Qwen2.5 ChatML template renderer mimicking tokenizer.apply_chat_template
+    class _ChatMLTokenizer:
+        pad_token_id = 0
+        eos_token_id = 0
+
+        def apply_chat_template(
+            self,
+            messages,
+            tokenize=False,
+            add_generation_prompt=False,
+            return_tensors=None,
+            return_dict=False,
+        ):
+            rendered = ""
+            for m in messages:
+                rendered += f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
+            if add_generation_prompt:
+                rendered += "<|im_start|>assistant\n"
+            if not tokenize:
+                return rendered
+            self.last_rendered = rendered
+            ids = torch.tensor([[1, 2, 3, 4]])
+            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
+        def decode(self, tokens, skip_special_tokens=True):
+            return target_cmd
+
+    tok = _ChatMLTokenizer()
+
+    # 1. Training-time rendering via Training/dataset.py -> prepare_hf_dataset
+    train_file = tmp_path / "train.jsonl"
+    val_file = tmp_path / "val.jsonl"
+    row = json.dumps({"record_id": "t1", "instruction": instruction, "command": target_cmd}) + "\n"
+    train_file.write_text(row, encoding="utf-8")
+    val_file.write_text(row, encoding="utf-8")
+
+    train_ds, _ = prepare_hf_dataset(
+        train_file=train_file,
+        val_file=val_file,
+        tokenizer=tok,
+    )
+    train_rendered = train_ds[0]["text"]
+
+    # 2. Inference-time rendering via QwenSFTCommandGenerator (even with RAG docs passed)
+    mock_model = MagicMock()
+    mock_model.device = "cpu"
+    mock_model.generate.return_value = torch.tensor([[1, 2, 3, 4, 5, 6]])
+
+    ctx = [
+        RetrievalResult(
+            doc_id="find_01",
+            command="find",
+            title="Search Files",
+            section="Search",
+            content="Find files.",
+            examples=["find . -name '*.py'"],
+            score=0.95,
+            command_category="file_search",
+            safety_level="safe",
+            metadata={"source_name": "GNU Findutils"},
+        )
+    ]
+
+    gen = QwenSFTCommandGenerator(model=mock_model, tokenizer=tok)
+    res = gen.generate(instruction, ctx)
+    assert res.is_valid is True
+    assert res.command == target_cmd
+
+    infer_rendered = tok.last_rendered
+    expected_train_full = f"{infer_rendered}{target_cmd}<|im_end|>\n"
+    assert train_rendered == expected_train_full
+    assert SFT_SYSTEM_PROMPT in infer_rendered
+    assert build_sft_messages(instruction)[0]["content"] == SFT_SYSTEM_PROMPT
+
+    # 3. Verify RAG-aware provider (MockCommandGenerator) still receives RAG XML tags
+    rag_gen = MockCommandGenerator(default_response="find /workspace -name '*.py'")
+    rag_gen.generate(instruction, ctx)
+    assert "<REFERENCE_DOCUMENTATION>" in rag_gen.last_prompt
+    assert "<USER_TASK>" in rag_gen.last_prompt
 
 
 def test_qwen_sft_ensure_loaded_subfolder_and_cpu_float32(monkeypatch):

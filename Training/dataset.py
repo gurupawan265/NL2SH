@@ -7,14 +7,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
-DEFAULT_SYSTEM_PROMPT = (
-    "You are an expert Linux shell assistant. Your task is to translate natural language "
-    "instructions into exact, executable Bash commands. Output only the command with no markdown, "
-    "explanation, or preamble."
-)
+from nl2sh.prompts import SFT_SYSTEM_PROMPT, build_sft_messages
+
+DEFAULT_SYSTEM_PROMPT = SFT_SYSTEM_PROMPT
 
 
 def validate_sft_record(record: Dict[str, Any], record_idx: int = 0) -> Tuple[bool, Optional[str]]:
@@ -80,19 +82,17 @@ def load_jsonl_dataset(
 def format_chat_messages(
     instruction: str,
     command: Optional[str] = None,
-    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    system_prompt: str = SFT_SYSTEM_PROMPT,
 ) -> List[Dict[str, str]]:
     """
     Construct chat message list compliant with Qwen2.5 chat template.
-    If command is None, format for inference generation prompt.
+    Delegates to nl2sh.prompts.build_sft_messages as the single source of truth.
     """
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": instruction.strip()},
-    ]
-    if command is not None:
-        messages.append({"role": "assistant", "content": command.strip()})
-    return messages
+    return build_sft_messages(
+        instruction=instruction,
+        command=command,
+        system_prompt=system_prompt,
+    )
 
 
 def format_qwen_text(
