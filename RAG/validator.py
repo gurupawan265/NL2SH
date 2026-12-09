@@ -149,33 +149,40 @@ class CommandValidator:
             rejection_reason=None,
         )
 
-    def _extract_from_markdown(self, text: str) -> Tuple[str, Optional[str]]:
+    def _extract_from_markdown(self, raw: str) -> Tuple[str, Optional[str]]:
         """
         Extract code from markdown code fences (```bash ... ``` or ``` ... ```).
-        Rejects responses with multiple disjoint code fences.
+        Rejects responses with multiple disjoint code fences or excessive prose outside fences,
+        while recovering unclosed fences, inline command backticks, and stray terminal escapes.
         """
-        fence_matches = list(re.finditer(r"```(?:bash|sh)?\s*\n?(.*?)\n?```", text, re.DOTALL | re.IGNORECASE))
+        text = raw.strip()
+
+        # 1. Match paired triple backtick blocks (```bash ... ``` or ``` ... ```)
+        fence_matches = list(
+            re.finditer(r"```(?:bash|sh)?\s*\n?(.*?)\n?```", text, flags=re.DOTALL | re.IGNORECASE)
+        )
 
         if len(fence_matches) > 1:
             return "", "Multiple distinct markdown code blocks found; ambiguous command extraction"
 
         if len(fence_matches) == 1:
             extracted = fence_matches[0].group(1).strip()
-            # If there is substantial text outside the code block, reject ambiguous commentary
             before = text[:fence_matches[0].start()].strip()
             after = text[fence_matches[0].end():].strip()
-            # Allow minor introductory words like "Here is the command:" but reject paragraphs
             if len(before.split()) > 10 or len(after.split()) > 10:
                 return "", "Excessive conversational text outside markdown code block"
-            return extracted, None
+            text = extracted
+        else:
+            # Strip unclosed leading and trailing markdown fences
+            text = re.sub(r"^```(?:bash|sh)?\s*", "", text, flags=re.IGNORECASE)
+            text = re.sub(r"\s*```$", "", text)
 
-        # Check for unclosed backticks
-        if text.count("```") % 2 != 0:
-            return "", "Malformed markdown: Unclosed code fence detected"
+        # 2. Strip surrounding inline backticks if the full command is enclosed (e.g. `ls -la`)
+        if text.startswith("`") and text.endswith("`") and text.count("`") == 2 and len(text) > 1:
+            text = text[1:-1]
 
-        # Check for inline single backticks wrapping whole command: `ls -la`
-        if text.startswith("`") and text.endswith("`") and text.count("`") == 2:
-            return text[1:-1].strip(), None
+        # 3. Strip trailing stray backticks, backslashes, or broken escapes (e.g. echo \pwd```)
+        text = re.sub(r"[`\\]+$", "", text).strip()
 
         return text, None
 

@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 import urllib.error
 import urllib.request
 
-from .prompt_builder import PromptBuilder
+from .prompt_builder import PromptBuilder, SFT_SYSTEM_PROMPT
 from .retriever import RetrievalResult
 from .validator import CommandValidator, ValidationResult
 
@@ -120,12 +120,19 @@ class BaseCommandGenerator(ABC):
         """
         doc_ids = [d.doc_id for d in context_documents]
 
-        # 1. Build prompt
-        prompt = self.prompt_builder.build_full_prompt(
-            instruction=instruction,
-            context_documents=context_documents,
-            execution_context=execution_context,
-        )
+        # 1. Build prompt: allow structured generators to build user content without prepending system prompt
+        if getattr(self, "use_chat_template", False):
+            prompt = self.prompt_builder.build_user_prompt(
+                instruction=instruction,
+                context_documents=context_documents,
+                execution_context=execution_context,
+            )
+        else:
+            prompt = self.prompt_builder.build_full_prompt(
+                instruction=instruction,
+                context_documents=context_documents,
+                execution_context=execution_context,
+            )
 
         # 2. Call model
         t0 = time.perf_counter()
@@ -430,6 +437,7 @@ class QwenSFTCommandGenerator(BaseCommandGenerator):
         self,
         adapter_path: Optional[str] = None,
         base_model_name: Optional[str] = None,
+        subfolder: Optional[str] = None,
         device: str = "auto",
         load_in_4bit: bool = False,
         max_new_tokens: int = 64,
@@ -439,13 +447,17 @@ class QwenSFTCommandGenerator(BaseCommandGenerator):
         tokenizer: Optional[Any] = None,
     ) -> None:
         model_id = base_model_name or self.DEFAULT_BASE_MODEL
+        # Default to SFT_SYSTEM_PROMPT unless explicitly provided
+        builder = prompt_builder or PromptBuilder(system_prompt=SFT_SYSTEM_PROMPT)
         super().__init__(
             provider_name="qwen-sft",
             model_name=model_id,
-            prompt_builder=prompt_builder,
+            prompt_builder=builder,
             validator=validator,
         )
+        self.use_chat_template = True
         self.adapter_path = adapter_path
+        self.subfolder = subfolder
         self.device = device
         self.load_in_4bit = load_in_4bit
         self.max_new_tokens = max_new_tokens
@@ -462,38 +474,59 @@ class QwenSFTCommandGenerator(BaseCommandGenerator):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        print(f"Loading Qwen SFT tokenizer: {self.model_name}...")
+        tokenizer_source = self.adapter_path if (self.adapter_path and self.subfolder) else self.model_name
+        tokenizer_kwargs: Dict[str, Any] = {
+            "trust_remote_code": True,
+            "padding_side": "left",
+        }
+        if self.subfolder:
+            tokenizer_kwargs["subfolder"] = self.subfolder
+
+        print(f"Loading Qwen SFT tokenizer: {tokenizer_source}...")
         self._tokenizer = AutoTokenizer.from_pretrained(
-            self.model_name,
-            trust_remote_code=True,
-            padding_side="left",
+            tokenizer_source,
+            **tokenizer_kwargs,
         )
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token
 
+        cuda_available = torch.cuda.is_available()
+        if cuda_available:
+            compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        else:
+            compute_dtype = torch.float32
+
         model_kwargs: Dict[str, Any] = {
             "trust_remote_code": True,
-            "torch_dtype": torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16,
+            "torch_dtype": compute_dtype,
         }
 
-        if self.load_in_4bit and torch.cuda.is_available():
+        if self.load_in_4bit and cuda_available:
             from transformers import BitsAndBytesConfig
             model_kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
                 bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16,
+                bnb_4bit_compute_dtype=compute_dtype,
             )
             model_kwargs["device_map"] = "auto"
-        elif torch.cuda.is_available():
+        elif cuda_available:
             model_kwargs["device_map"] = "auto"
 
         print(f"Loading base Qwen model: {self.model_name}...")
         base_model = AutoModelForCausalLM.from_pretrained(self.model_name, **model_kwargs)
 
-        if self.adapter_path and Path(self.adapter_path).exists():
+        # Load adapter from local path or HF repo (with optional subfolder)
+        if self.adapter_path:
             from peft import PeftModel
-            print(f"Applying fine-tuned LoRA adapter from {self.adapter_path}...")
-            self._model = PeftModel.from_pretrained(base_model, self.adapter_path)
+            peft_kwargs: Dict[str, Any] = {}
+            if self.subfolder:
+                peft_kwargs["subfolder"] = self.subfolder
+
+            if Path(self.adapter_path).exists():
+                print(f"Applying fine-tuned LoRA adapter from local path {self.adapter_path}...")
+            else:
+                print(f"Applying fine-tuned LoRA adapter from HuggingFace {self.adapter_path}...")
+            self._model = PeftModel.from_pretrained(base_model, self.adapter_path, **peft_kwargs)
         else:
             self._model = base_model
 
@@ -503,45 +536,72 @@ class QwenSFTCommandGenerator(BaseCommandGenerator):
         self._ensure_loaded()
         start_time = time.perf_counter()
 
-        # Format input prompt into Qwen ChatML if not already formatted
-        if "<|im_start|>" not in prompt:
-            formatted_prompt = (
-                f"<|im_start|>system\n{self.prompt_builder.system_prompt}<|im_end|>\n"
-                f"<|im_start|>user\n{prompt.strip()}<|im_end|>\n"
-                f"<|im_start|>assistant\n"
-            )
+        import torch
+
+        # If the incoming prompt is already a fully formed chat string (e.g. from an external harness), respect it;
+        # otherwise construct standard messages using SFT_SYSTEM_PROMPT and user prompt:
+        target_device = getattr(self._model, "device", "cpu")
+
+        if "<|im_start|>" in prompt:
+            inputs = self._tokenizer(prompt, return_tensors="pt")
+            inputs = {k: v.to(target_device) if hasattr(v, "to") else v for k, v in inputs.items()}
         else:
-            formatted_prompt = prompt
+            messages = [
+                {"role": "system", "content": self.prompt_builder.system_prompt},
+                {"role": "user", "content": prompt.strip()},
+            ]
+            inputs = None
+            if hasattr(self._tokenizer, "apply_chat_template"):
+                try:
+                    res = self._tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=True,
+                        add_generation_prompt=True,
+                        return_tensors="pt",
+                        return_dict=True,
+                    )
+                    if isinstance(res, dict) and "input_ids" in res:
+                        inputs = res
+                except Exception:
+                    inputs = None
 
-        if hasattr(self._tokenizer, "__call__") and hasattr(self._model, "generate"):
-            import torch
-            inputs = self._tokenizer(formatted_prompt, return_tensors="pt")
-            device = getattr(self._model, "device", "cpu")
-            inputs = {k: v.to(device) for k, v in inputs.items()}
-
-            prompt_tokens = inputs["input_ids"].shape[1]
-            with torch.no_grad():
-                outputs = self._model.generate(
-                    **inputs,
-                    max_new_tokens=self.max_new_tokens,
-                    do_sample=False,
-                    pad_token_id=getattr(self._tokenizer, "pad_token_id", None),
+            if inputs is None:
+                if hasattr(self._tokenizer, "apply_chat_template") and not isinstance(self._tokenizer, type(self._tokenizer)):
+                    pass
+                formatted_prompt = (
+                    f"<|im_start|>system\n{self.prompt_builder.system_prompt}<|im_end|>\n"
+                    f"<|im_start|>user\n{prompt.strip()}<|im_end|>\n"
+                    f"<|im_start|>assistant\n"
                 )
+                inputs = self._tokenizer(formatted_prompt, return_tensors="pt")
 
-            comp_tokens = outputs[0].shape[0] - prompt_tokens
-            raw_output = self._tokenizer.decode(
-                outputs[0][prompt_tokens:],
-                skip_special_tokens=True,
+            inputs = {k: v.to(target_device) if hasattr(v, "to") else v for k, v in inputs.items()}
+
+        prompt_length = inputs["input_ids"].shape[1]
+
+        pad_token_id = getattr(self._tokenizer, "pad_token_id", None)
+        if pad_token_id is None:
+            pad_token_id = getattr(self._tokenizer, "eos_token_id", None)
+
+        with torch.no_grad():
+            outputs = self._model.generate(
+                **inputs,
+                max_new_tokens=self.max_new_tokens,
+                do_sample=False,
+                pad_token_id=pad_token_id,
             )
-            self.last_token_usage = {
-                "prompt_tokens": int(prompt_tokens),
-                "completion_tokens": int(comp_tokens),
-                "total_tokens": int(prompt_tokens + comp_tokens),
-            }
-            self.last_latency = round(time.perf_counter() - start_time, 4)
-            return raw_output.strip()
 
-        raise RuntimeError("QwenSFT model or tokenizer is not properly initialized.")
+        generated_tokens = outputs[0][prompt_length:]
+        comp_tokens = len(generated_tokens)
+        raw_output = self._tokenizer.decode(generated_tokens, skip_special_tokens=True).strip()
+
+        self.last_token_usage = {
+            "prompt_tokens": int(prompt_length),
+            "completion_tokens": int(comp_tokens),
+            "total_tokens": int(prompt_length + comp_tokens),
+        }
+        self.last_latency = round(time.perf_counter() - start_time, 4)
+        return raw_output
 
 
 

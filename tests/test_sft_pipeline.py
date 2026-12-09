@@ -201,6 +201,148 @@ def test_qwen_sft_generator_mocked_inference():
     assert res.token_usage["completion_tokens"] == 2
 
 
+def test_qwen_sft_generator_uses_apply_chat_template():
+    """Verify QwenSFTCommandGenerator uses apply_chat_template with SFT_SYSTEM_PROMPT and user prompt."""
+    import torch
+    from unittest.mock import MagicMock
+    from RAG.prompt_builder import SFT_SYSTEM_PROMPT
+
+    mock_model = MagicMock()
+    mock_model.device = "cpu"
+    dummy_input_ids = torch.tensor([[10, 20, 30, 40]])
+    dummy_output_ids = torch.tensor([[10, 20, 30, 40, 50, 60]])
+    mock_model.generate.return_value = dummy_output_ids
+
+    mock_tokenizer = MagicMock()
+    mock_tokenizer.apply_chat_template.return_value = {
+        "input_ids": dummy_input_ids,
+        "attention_mask": torch.tensor([[1, 1, 1, 1]]),
+    }
+    mock_tokenizer.pad_token_id = 0
+    mock_tokenizer.eos_token_id = 0
+    mock_tokenizer.decode.return_value = "pwd"
+
+    gen = QwenSFTCommandGenerator(
+        model=mock_model,
+        tokenizer=mock_tokenizer,
+    )
+
+    res = gen.generate("Print working directory", [])
+    assert res.is_valid is True
+    assert res.command == "pwd"
+
+    # Assert apply_chat_template was called with correct structured messages
+    assert mock_tokenizer.apply_chat_template.called
+    call_args = mock_tokenizer.apply_chat_template.call_args
+    messages_passed = call_args[0][0]
+    assert messages_passed[0]["role"] == "system"
+    assert messages_passed[0]["content"] == SFT_SYSTEM_PROMPT
+    assert messages_passed[1]["role"] == "user"
+    assert "<USER_TASK>" in messages_passed[1]["content"]
+    assert "Print working directory" in messages_passed[1]["content"]
+    # Verify add_generation_prompt=True was requested
+    assert call_args[1].get("add_generation_prompt") is True
+
+
+def test_qwen_sft_ensure_loaded_subfolder_and_cpu_float32(monkeypatch):
+    """Verify _ensure_loaded passes subfolder to tokenizer & PEFT and uses float32 on CPU."""
+    import types
+    import torch
+
+    mock_tokenizer_cls = MagicMock()
+    mock_tok_instance = MagicMock()
+    mock_tok_instance.pad_token = None
+    mock_tok_instance.eos_token = "<|im_end|>"
+    mock_tokenizer_cls.from_pretrained.return_value = mock_tok_instance
+
+    mock_model_cls = MagicMock()
+    mock_base_model = MagicMock()
+    mock_model_cls.from_pretrained.return_value = mock_base_model
+
+    mock_peft_cls = MagicMock()
+    mock_peft_model = MagicMock()
+    mock_peft_cls.from_pretrained.return_value = mock_peft_model
+
+    fake_transformers = types.SimpleNamespace(
+        AutoTokenizer=mock_tokenizer_cls,
+        AutoModelForCausalLM=mock_model_cls,
+        BitsAndBytesConfig=MagicMock(),
+    )
+    fake_peft = types.SimpleNamespace(PeftModel=mock_peft_cls)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+    gen = QwenSFTCommandGenerator(
+        adapter_path="gurupawan/nl2sh-training-checkpoints",
+        subfolder="checkpoints/checkpoint-3400",
+    )
+    gen._ensure_loaded()
+
+    # Tokenizer loaded from adapter repo with subfolder
+    mock_tokenizer_cls.from_pretrained.assert_called_once_with(
+        "gurupawan/nl2sh-training-checkpoints",
+        trust_remote_code=True,
+        padding_side="left",
+        subfolder="checkpoints/checkpoint-3400",
+    )
+    # Base model uses torch.float32 on CPU
+    mock_model_cls.from_pretrained.assert_called_once_with(
+        "Qwen/Qwen2.5-Coder-3B-Instruct",
+        trust_remote_code=True,
+        torch_dtype=torch.float32,
+    )
+    # PEFT adapter loaded with subfolder
+    mock_peft_cls.from_pretrained.assert_called_once_with(
+        mock_base_model,
+        "gurupawan/nl2sh-training-checkpoints",
+        subfolder="checkpoints/checkpoint-3400",
+    )
+    mock_peft_model.eval.assert_called_once()
+
+
+def test_qwen_sft_ensure_loaded_cuda_dtype(monkeypatch):
+    """Verify _ensure_loaded uses bfloat16/float16 when CUDA is available."""
+    import types
+    import torch
+
+    mock_tokenizer_cls = MagicMock()
+    mock_tok_instance = MagicMock()
+    mock_tok_instance.pad_token = "<|endoftext|>"
+    mock_tokenizer_cls.from_pretrained.return_value = mock_tok_instance
+
+    mock_model_cls = MagicMock()
+    mock_base_model = MagicMock()
+    mock_model_cls.from_pretrained.return_value = mock_base_model
+
+    fake_transformers = types.SimpleNamespace(
+        AutoTokenizer=mock_tokenizer_cls,
+        AutoModelForCausalLM=mock_model_cls,
+        BitsAndBytesConfig=MagicMock(),
+    )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    gen = QwenSFTCommandGenerator()
+    gen._ensure_loaded()
+
+    mock_tokenizer_cls.from_pretrained.assert_called_once_with(
+        "Qwen/Qwen2.5-Coder-3B-Instruct",
+        trust_remote_code=True,
+        padding_side="left",
+    )
+    mock_model_cls.from_pretrained.assert_called_once_with(
+        "Qwen/Qwen2.5-Coder-3B-Instruct",
+        trust_remote_code=True,
+        torch_dtype=torch.float16,
+        device_map="auto",
+    )
+    mock_base_model.eval.assert_called_once()
+
+
 def test_app_init_rag_pipeline_qwen_sft(tmp_path):
     """Test that app.init_rag_pipeline supports provider='qwen-sft'."""
     from RAG.retriever import BashRetriever

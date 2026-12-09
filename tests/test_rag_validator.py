@@ -62,11 +62,50 @@ def test_markdown_code_fence_extraction(validator):
     assert r3.command == "chmod 755 script.sh"
 
 
-def test_malformed_unclosed_markdown_fence(validator):
-    """Test that unclosed code fences are detected and rejected."""
+def test_unclosed_markdown_fence_recovery(validator):
+    """Test that unclosed code fences are stripped and the underlying command is recovered."""
     res = validator.validate("```bash\nls -la")
+    assert res.is_valid is True
+    assert res.command == "ls -la"
+
+
+def test_stray_backticks_and_escapes_cleaned(validator):
+    """Test that trailing broken backticks and backslash artifacts are cleaned."""
+    res1 = validator.validate("echo $(pwd)```")
+    assert res1.is_valid is True
+    assert res1.command == "echo $(pwd)"
+
+    res2 = validator.validate(r"\pwd```")
+    assert res2.is_valid is True
+    # The trailing ``` is stripped by validator
+    assert res2.command == r"\pwd"
+
+
+def test_multiple_markdown_code_blocks_rejected(validator):
+    """Test that responses containing multiple distinct markdown code blocks are rejected."""
+    multi_fence = "```bash\nls -la\n```\nAlso try:\n```bash\nfind . -maxdepth 1\n```"
+    res = validator.validate(multi_fence)
     assert res.is_valid is False
-    assert "Unclosed code fence" in res.rejection_reason
+    assert "Multiple distinct markdown code blocks" in res.rejection_reason
+
+
+def test_excessive_conversational_prose_outside_fence_rejected(validator):
+    """Test that responses with >10 words of prose before or after a code block are rejected."""
+    prose_before = (
+        "Sure, here is a very detailed explanation of how to list all files "
+        "in your current working directory safely:\n```bash\nls -la\n```"
+    )
+    r1 = validator.validate(prose_before)
+    assert r1.is_valid is False
+    assert "Excessive conversational text" in r1.rejection_reason
+
+    prose_after = (
+        "```bash\nls -la\n```\n"
+        "This command will list all files including hidden entries in long format for your inspection."
+    )
+    r2 = validator.validate(prose_after)
+    assert r2.is_valid is False
+    assert "Excessive conversational text" in r2.rejection_reason
 
 
 def test_introductory_label_stripping(validator):
