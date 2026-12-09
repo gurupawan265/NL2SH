@@ -253,6 +253,22 @@ def run_inspect_mode(config: SFTTrainingConfig) -> None:
     print("=" * 65)
 
 
+MODEL_INPUT_COLUMNS = ("input_ids", "attention_mask")
+
+
+def strip_non_model_columns(dataset: Any) -> Any:
+    """
+    Remove raw string/metadata columns (e.g. 'text', 'instruction', 'command', 'record_id')
+    after tokenization so only numerical model inputs reach the data collator and tokenizer.pad().
+    """
+    if dataset is None or not hasattr(dataset, "column_names"):
+        return dataset
+    cols_to_remove = [col for col in dataset.column_names if col not in MODEL_INPUT_COLUMNS]
+    if cols_to_remove:
+        return dataset.remove_columns(cols_to_remove)
+    return dataset
+
+
 def resolve_run_directories(config: SFTTrainingConfig, dry_run: bool = False) -> Tuple[str, str]:
     """
     Return (output_dir, adapter_output_dir) isolated by run mode.
@@ -470,7 +486,7 @@ def build_training_pipeline(
         optim=config.optim if torch.cuda.is_available() else "adamw_torch",
         seed=config.seed,
         report_to=config.report_to,
-        remove_unused_columns=False,
+        remove_unused_columns=True,
     )
 
     # Response-only loss masking: masks user and system tokens so loss is computed ONLY on bash command tokens
@@ -516,6 +532,10 @@ def build_training_pipeline(
         args=training_args,
         callbacks=callbacks,
     )
+
+    # Ensure no raw string/metadata columns reach DataCollatorForCompletionOnlyLM / tokenizer.pad()
+    trainer.train_dataset = strip_non_model_columns(trainer.train_dataset)
+    trainer.eval_dataset = strip_non_model_columns(trainer.eval_dataset)
 
     # 9. Resume Resolution (isolated: dry_run never resumes or downloads; normal run uses clean_v1 only)
     resume_from_checkpoint = resolve_resume_checkpoint(

@@ -730,3 +730,221 @@ def test_local_checkpoint_isolation_ignores_dry_run_and_legacy(tmp_path, monkeyp
     resumed_clean = resolve_resume_checkpoint(cfg, dry_run=False, resume=True, token="hf_dummy")
     assert resumed_clean == str(clean_ckpt)
     mock_api.list_repo_files.assert_not_called()
+
+
+def test_collator_receives_only_tokenized_inputs_and_preserves_assistant_target():
+    """
+    Regression test for Kaggle `ValueError: too many dimensions 'str'`:
+    1. Build representative train/val datasets via prepare_hf_dataset.
+    2. Verify raw string columns cause tokenizer.pad() to fail if not stripped,
+       and strip_non_model_columns() removes all string metadata for both train and val.
+    3. Verify collated batch has matching input_ids/labels shapes and preserves assistant command tokens.
+    """
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import DataCollatorForLanguageModeling, PreTrainedTokenizerFast
+    from Scripts.train_sft import MODEL_INPUT_COLUMNS, strip_non_model_columns
+
+    # Build a tiny offline WordLevel tokenizer with ChatML tokens
+    vocab = {
+        "<pad>": 0, "<unk>": 1, "<|im_start|>": 2, "<|im_end|>": 3,
+        "system": 4, "user": 5, "assistant": 6,
+    }
+    train_ds, val_ds = prepare_hf_dataset(
+        train_file="data/processed/train.jsonl",
+        val_file="data/processed/val.jsonl",
+        max_train_samples=4,
+        max_val_samples=2,
+    )
+    for text in list(train_ds["text"]) + list(val_ds["text"]):
+        for tok in text.split():
+            if tok not in vocab:
+                vocab[tok] = len(vocab)
+
+    backend = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        pad_token="<pad>",
+        eos_token="<|im_end|>",
+        unk_token="<unk>",
+    )
+
+    def _tokenize(batch):
+        enc = tok(batch["text"], truncation=True, max_length=512)
+        return {"input_ids": enc["input_ids"], "attention_mask": enc["attention_mask"]}
+
+    tok_train = train_ds.map(_tokenize, batched=True)
+    tok_val = val_ds.map(_tokenize, batched=True)
+
+    collator = DataCollatorForLanguageModeling(tokenizer=tok, mlm=False)
+
+    # Without stripping string columns, collating triggers ValueError on raw string feature ('text' / 'str')
+    with pytest.raises(ValueError, match="text|str"):
+        collator([tok_train[i] for i in range(2)])
+
+    # After strip_non_model_columns, both train and val contain only valid model inputs
+    clean_train = strip_non_model_columns(tok_train)
+    clean_val = strip_non_model_columns(tok_val)
+    assert set(clean_train.column_names) == {"input_ids", "attention_mask"}
+    assert set(clean_val.column_names) == {"input_ids", "attention_mask"}
+    assert all(col in MODEL_INPUT_COLUMNS for col in clean_train.column_names)
+
+    # Collate representative train and val batches
+    train_batch = collator([clean_train[i] for i in range(len(clean_train))])
+    val_batch = collator([clean_val[i] for i in range(len(clean_val))])
+
+    assert train_batch["input_ids"].shape == train_batch["labels"].shape
+    assert val_batch["input_ids"].shape == val_batch["labels"].shape
+
+    # Confirm assistant command tokens remain in the supervised target (not masked to -100)
+    sample_labels = train_batch["labels"][0]
+    unmasked_ids = [int(t) for t in sample_labels if int(t) not in (-100, tok.pad_token_id)]
+    decoded_target = tok.decode(unmasked_ids)
+    expected_cmd_tokens = train_ds[0]["command"].split()
+    for token_str in expected_cmd_tokens:
+        assert token_str in decoded_target
+
+    # Confirm train_sft.py enables remove_unused_columns=True
+    train_sft_src = Path("Scripts/train_sft.py").read_text(encoding="utf-8")
+    assert "remove_unused_columns=True" in train_sft_src
+    assert "strip_non_model_columns(trainer.train_dataset)" in train_sft_src
+    assert "strip_non_model_columns(trainer.eval_dataset)" in train_sft_src
+
+
+def test_trl_completion_only_collator_and_sft_trainer_preprocessing(tmp_path):
+    """
+    Validate the ACTUAL trl.DataCollatorForCompletionOnlyLM and trl.SFTTrainer preprocessing path
+    (requires trl==0.12.2, skipped only when trl is not installed in the active environment).
+    """
+    trl = pytest.importorskip("trl")
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Sequence, Split, WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast, Qwen2Config, Qwen2ForCausalLM, TrainingArguments
+    from trl import DataCollatorForCompletionOnlyLM, SFTTrainer
+    from Scripts.train_sft import MODEL_INPUT_COLUMNS, strip_non_model_columns
+
+    assert MODEL_INPUT_COLUMNS == ("input_ids", "attention_mask")
+
+    train_ds, val_ds = prepare_hf_dataset(
+        train_file="data/processed/train.jsonl",
+        val_file="data/processed/val.jsonl",
+        max_train_samples=4,
+        max_val_samples=2,
+    )
+
+    # Build a small offline ChatML tokenizer that splits <|im_start|>, <|im_end|>, and newlines cleanly
+    vocab = {
+        "<pad>": 0,
+        "<unk>": 1,
+        "<|im_start|>": 2,
+        "<|im_end|>": 3,
+        "\n": 4,
+        "system": 5,
+        "user": 6,
+        "assistant": 7,
+    }
+    for text in list(train_ds["text"]) + list(val_ds["text"]):
+        cleaned = text.replace("<|im_start|>", " ").replace("<|im_end|>", " ").replace("\n", " ")
+        for tok_s in cleaned.split():
+            if tok_s not in vocab:
+                vocab[tok_s] = len(vocab)
+
+    backend = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = Sequence([
+        Split("<|im_start|>", behavior="isolated"),
+        Split("<|im_end|>", behavior="isolated"),
+        Split("\n", behavior="isolated"),
+        WhitespaceSplit(),
+    ])
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        pad_token="<pad>",
+        eos_token="<|im_end|>",
+        unk_token="<unk>",
+    )
+
+    collator = DataCollatorForCompletionOnlyLM(
+        response_template="<|im_start|>assistant\n",
+        tokenizer=tok,
+    )
+
+    # Tiny offline Qwen2 model from config (zero downloads)
+    model = Qwen2ForCausalLM(
+        Qwen2Config(
+            vocab_size=len(vocab),
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+        )
+    )
+
+    args = TrainingArguments(
+        output_dir=str(tmp_path / "sft_out"),
+        per_device_train_batch_size=2,
+        per_device_eval_batch_size=2,
+        remove_unused_columns=True,
+        report_to="none",
+    )
+
+    trainer = SFTTrainer(
+        model=model,
+        train_dataset=train_ds,
+        eval_dataset=val_ds,
+        dataset_text_field="text",
+        max_seq_length=512,
+        data_collator=collator,
+        processing_class=tok,
+        args=args,
+    )
+
+    trainer.train_dataset = strip_non_model_columns(trainer.train_dataset)
+    trainer.eval_dataset = strip_non_model_columns(trainer.eval_dataset)
+
+    assert trainer.train_dataset.column_names == ["input_ids", "attention_mask"]
+    assert trainer.eval_dataset.column_names == ["input_ids", "attention_mask"]
+
+    # Collate train and eval batches through the actual TRL DataCollatorForCompletionOnlyLM
+    train_batch = next(iter(trainer.get_train_dataloader()))
+    val_batch = next(iter(trainer.get_eval_dataloader()))
+
+    for batch in (train_batch, val_batch):
+        assert set(batch.keys()) == {"input_ids", "attention_mask", "labels"}
+        assert batch["input_ids"].shape == batch["attention_mask"].shape == batch["labels"].shape
+
+    # Verify masking on every row in train_batch:
+    # - system, user, and padding tokens must be -100
+    # - assistant command tokens + <|im_end|> must remain supervised
+    for row_idx in range(train_batch["input_ids"].shape[0]):
+        input_ids = train_batch["input_ids"][row_idx].tolist()
+        attn_mask = train_batch["attention_mask"][row_idx].tolist()
+        labels = train_batch["labels"][row_idx].tolist()
+
+        # Padding tokens (attention_mask == 0) must be masked with -100
+        for mask_bit, lbl_val in zip(attn_mask, labels):
+            if mask_bit == 0:
+                assert lbl_val == -100
+
+        supervised_ids = [lbl for lbl in labels if lbl != -100]
+        assert len(supervised_ids) > 0
+        decoded_supervised = tok.decode(supervised_ids).strip()
+
+        # System/user prompts must NOT appear in supervised tokens
+        assert "You are an expert Linux shell assistant" not in decoded_supervised
+        assert "<|im_start|>" not in decoded_supervised
+        # Assistant command + <|im_end|> must be supervised
+        assert "<|im_end|>" in decoded_supervised
+        assert any(cmd.strip() in decoded_supervised for cmd in train_ds["command"])
+
+    # Verify pre-existing variable-length 'labels' column is NOT compatible with DataCollatorForCompletionOnlyLM
+    # (confirming MODEL_INPUT_COLUMNS must keep only input_ids and attention_mask)
+    bad_examples = [
+        {"input_ids": [2, 7, 4, 3], "attention_mask": [1, 1, 1, 1], "labels": [2, 7, 4, 3]},
+        {"input_ids": [2, 7, 3], "attention_mask": [1, 1, 1], "labels": [2, 7, 3]},
+    ]
+    with pytest.raises(ValueError):
+        collator(bad_examples)
