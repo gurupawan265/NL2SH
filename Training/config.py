@@ -20,8 +20,8 @@ class SFTTrainingConfig:
     model_name_or_path: str = "Qwen/Qwen2.5-Coder-3B-Instruct"
     train_file: str = "data/processed/train.jsonl"
     val_file: str = "data/processed/val.jsonl"
-    output_dir: str = "checkpoints/qwen2.5-coder-3b-nl2sh-sft"
-    adapter_output_dir: str = "adapters/qwen2.5-coder-3b-nl2sh-sft"
+    output_dir: str = "checkpoints/clean_v1/qwen2.5-coder-3b-nl2sh-sft"
+    adapter_output_dir: str = "adapters/clean_v1/qwen2.5-coder-3b-nl2sh-sft"
 
     # Context & Tokenizer Limits
     max_seq_length: int = 384
@@ -72,7 +72,14 @@ class SFTTrainingConfig:
     eval_steps: int = 200
     save_strategy: str = "steps"
     save_steps: int = 200
-    save_total_limit: int = 2
+    save_total_limit: int = 3
+    load_best_model_at_end: bool = True
+    metric_for_best_model: str = "eval_loss"
+    greater_is_better: bool = False
+    early_stopping_patience: int = 3
+    hf_checkpoint_repo: str = "gurupawan/nl2sh-training-checkpoints"
+    hf_checkpoint_namespace: str = "clean_v1"
+    max_steps: int = -1
     seed: int = 42
     report_to: str = "none"
 

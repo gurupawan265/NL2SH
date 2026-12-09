@@ -1,13 +1,15 @@
 # NL2SH Supervised Fine-Tuning (SFT) Configuration
-# Optimized for Qwen2.5-Coder-3B-Instruct with QLoRA on Google Colab T4 / L4 / A100
+# Aligned with working Kaggle/Colab T4 QLoRA setup for Qwen2.5-Coder-3B-Instruct
 
 model_name_or_path: "Qwen/Qwen2.5-Coder-3B-Instruct"
 train_file: "data/processed/train.jsonl"
 val_file: "data/processed/val.jsonl"
-output_dir: "checkpoints/qwen2.5-coder-3b-nl2sh-sft"
-adapter_output_dir: "adapters/qwen2.5-coder-3b-nl2sh-sft"
+output_dir: "checkpoints/clean_v1/qwen2.5-coder-3b-nl2sh-sft"
+adapter_output_dir: "adapters/clean_v1/qwen2.5-coder-3b-nl2sh-sft"
+hf_checkpoint_repo: "gurupawan/nl2sh-training-checkpoints"
+hf_checkpoint_namespace: "clean_v1"
 
-max_seq_length: 384
+max_seq_length: 512
 padding_side: "right"
 response_template: "<|im_start|>assistant\n"
 
@@ -28,6 +30,7 @@ per_device_train_batch_size: 4
 per_device_eval_batch_size: 4
 gradient_accumulation_steps: 4
 num_train_epochs: 3
+max_steps: -1
 learning_rate: 0.0002
 warmup_ratio: 0.03
 lr_scheduler_type: "cosine"
@@ -37,9 +40,9 @@ load_in_4bit: true
 load_in_8bit: false
 bnb_4bit_quant_type: "nf4"
 bnb_4bit_use_double_quant: true
-bnb_4bit_compute_dtype: "bfloat16"
-bf16: true
-fp16: false
+bnb_4bit_compute_dtype: "float16"
+bf16: false
+fp16: true
 gradient_checkpointing: true
 optim: "paged_adamw_8bit"
 
@@ -48,7 +51,10 @@ eval_strategy: "steps"
 eval_steps: 200
 save_strategy: "steps"
 save_steps: 200
-save_total_limit: 2
+save_total_limit: 3
+load_best_model_at_end: true
+metric_for_best_model: "eval_loss"
+greater_is_better: false
+early_stopping_patience: 3
 seed: 42
 report_to: "none"
-

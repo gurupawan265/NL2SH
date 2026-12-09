@@ -470,3 +470,263 @@ def test_compare_evaluation_models_baseline_summary():
     assert "92.0%" in table
     assert "79.0%" in table
     assert "Groq Baseline" in table
+
+
+def test_sft_yaml_aligned_with_kaggle_t4():
+    """Verify Training/sft_config.yaml matches the working Kaggle T4 QLoRA setup."""
+    cfg = SFTTrainingConfig.from_yaml("Training/sft_config.yaml")
+    assert cfg.max_seq_length == 512
+    assert cfg.fp16 is True
+    assert cfg.bf16 is False
+    assert cfg.bnb_4bit_compute_dtype == "float16"
+    assert cfg.eval_steps == 200
+    assert cfg.save_steps == 200
+    assert cfg.save_total_limit == 3
+    assert cfg.load_best_model_at_end is True
+    assert cfg.metric_for_best_model == "eval_loss"
+    assert cfg.greater_is_better is False
+    assert cfg.early_stopping_patience == 3
+    assert cfg.hf_checkpoint_repo == "gurupawan/nl2sh-training-checkpoints"
+    assert cfg.hf_checkpoint_namespace == "clean_v1"
+    assert len(cfg.lora_target_modules) == 7
+
+
+def test_train_sft_resolve_hf_token_from_env(monkeypatch):
+    """Verify resolve_hf_token reads HF_TOKEN from environment without hardcoding."""
+    from Scripts.train_sft import resolve_hf_token
+
+    monkeypatch.setenv("HF_TOKEN", "hf_test_env_token")
+    assert resolve_hf_token() == "hf_test_env_token"
+    assert resolve_hf_token("hf_explicit") == "hf_explicit"
+
+
+def test_train_sft_ignores_legacy_checkpoints_and_starts_fresh(tmp_path, monkeypatch):
+    """Fresh clean_v1 run must ignore legacy checkpoints/checkpoint-1800 and checkpoint-3400."""
+    import huggingface_hub
+    from Scripts.train_sft import download_latest_hf_checkpoint
+
+    mock_api = MagicMock()
+    mock_api.list_repo_files.return_value = [
+        "checkpoints/checkpoint-1800/trainer_state.json",
+        "checkpoints/checkpoint-3400/trainer_state.json",
+        "checkpoints/checkpoint-3400/adapter_model.safetensors",
+    ]
+    mock_snapshot = MagicMock()
+    monkeypatch.setattr(huggingface_hub, "HfApi", MagicMock(return_value=mock_api))
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", mock_snapshot)
+
+    out_dir = tmp_path / "out"
+    restored = download_latest_hf_checkpoint(
+        "gurupawan/nl2sh-training-checkpoints",
+        out_dir,
+        token="hf_dummy",
+        namespace="clean_v1",
+    )
+    assert restored is None
+    mock_snapshot.assert_not_called()
+
+
+def test_train_sft_download_latest_hf_checkpoint(tmp_path, monkeypatch):
+    """Verify download_latest_hf_checkpoint discovers clean_v1 checkpoints and ignores legacy ones."""
+    import huggingface_hub
+    from Scripts.train_sft import download_latest_hf_checkpoint
+
+    fake_snapshot = tmp_path / "hf_cache"
+    (fake_snapshot / "clean_v1" / "checkpoints" / "checkpoint-600").mkdir(parents=True)
+    (fake_snapshot / "clean_v1" / "checkpoints" / "checkpoint-600" / "trainer_state.json").write_text("{}", encoding="utf-8")
+
+    mock_api = MagicMock()
+    mock_api.list_repo_files.return_value = [
+        "checkpoints/checkpoint-1800/trainer_state.json",
+        "checkpoints/checkpoint-3400/trainer_state.json",
+        "clean_v1/checkpoints/checkpoint-200/trainer_state.json",
+        "clean_v1/checkpoints/checkpoint-600/trainer_state.json",
+        "clean_v1/checkpoints/checkpoint-600/adapter_model.safetensors",
+    ]
+    mock_snapshot = MagicMock(return_value=str(fake_snapshot))
+    monkeypatch.setattr(huggingface_hub, "HfApi", MagicMock(return_value=mock_api))
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", mock_snapshot)
+
+    out_dir = tmp_path / "out"
+    restored = download_latest_hf_checkpoint(
+        "gurupawan/nl2sh-training-checkpoints",
+        out_dir,
+        token="hf_dummy",
+        namespace="clean_v1",
+    )
+    assert restored is not None
+    assert Path(restored).name == "checkpoint-600"
+    assert (out_dir / "checkpoint-600" / "trainer_state.json").is_file()
+    mock_snapshot.assert_called_once()
+    assert mock_snapshot.call_args.kwargs["allow_patterns"] == ["clean_v1/checkpoints/checkpoint-600/*"]
+
+
+def test_upload_checkpoint_to_hf_handles_failure_safely(tmp_path, capsys):
+    """Periodic HF upload failure must not abort training and must preserve local checkpoint."""
+    from Scripts.train_sft import upload_checkpoint_to_hf
+
+    ckpt_dir = tmp_path / "checkpoint-200"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "adapter_model.safetensors").write_text("weights", encoding="utf-8")
+
+    failing_api = MagicMock()
+    failing_api.upload_folder.side_effect = RuntimeError("network timeout")
+
+    ok = upload_checkpoint_to_hf(
+        ckpt_dir=ckpt_dir,
+        repo_id="gurupawan/nl2sh-training-checkpoints",
+        step=200,
+        token="hf_dummy",
+        namespace="clean_v1",
+        hf_api=failing_api,
+    )
+    assert ok is False
+    assert (ckpt_dir / "adapter_model.safetensors").is_file()
+    captured = capsys.readouterr()
+    assert "checkpoint-200" in captured.err
+    assert "network timeout" in captured.err
+    assert "Backed up" not in captured.out
+
+    # Success path uploads under clean_v1/checkpoints/checkpoint-200
+    ok_api = MagicMock()
+    ok = upload_checkpoint_to_hf(
+        ckpt_dir=ckpt_dir,
+        repo_id="gurupawan/nl2sh-training-checkpoints",
+        step=200,
+        token="hf_dummy",
+        namespace="clean_v1",
+        hf_api=ok_api,
+    )
+    assert ok is True
+    assert ok_api.upload_folder.call_args.kwargs["path_in_repo"] == "clean_v1/checkpoints/checkpoint-200"
+
+
+def test_push_best_adapter_to_hf_handles_failure_safely(tmp_path, capsys):
+    """Final adapter upload failure must preserve local adapter and report error clearly."""
+    from Scripts.train_sft import push_best_adapter_to_hf
+
+    adapter_dir = tmp_path / "best_adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+
+    failing_api = MagicMock()
+    failing_api.upload_folder.side_effect = RuntimeError("503 Service Unavailable")
+
+    ok = push_best_adapter_to_hf(
+        adapter_dir=adapter_dir,
+        repo_id="gurupawan/nl2sh-training-checkpoints",
+        token="hf_dummy",
+        namespace="clean_v1",
+        hf_api=failing_api,
+    )
+    assert ok is False
+    assert (adapter_dir / "adapter_config.json").is_file()
+    captured = capsys.readouterr()
+    assert "503 Service Unavailable" in captured.err
+    assert "Local adapter preserved" in captured.err
+
+    ok_api = MagicMock()
+    ok = push_best_adapter_to_hf(
+        adapter_dir=adapter_dir,
+        repo_id="gurupawan/nl2sh-training-checkpoints",
+        token="hf_dummy",
+        namespace="clean_v1",
+        hf_api=ok_api,
+    )
+    assert ok is True
+    assert ok_api.upload_folder.call_args.kwargs["path_in_repo"] == "clean_v1/best_adapter"
+
+
+def test_clean_notebook_structure_and_dry_run():
+    """Verify Notebooks/02_sft_training_clean.ipynb is valid JSON, idempotent in Cell 3, and has DRY_RUN."""
+    import re
+
+    nb_path = Path("Notebooks/02_sft_training_clean.ipynb")
+    assert nb_path.is_file()
+
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    full_source = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+    assert "DRY_RUN = True" in full_source
+    assert "transformers==4.46.3" in full_source
+    assert "trl==0.12.2" in full_source
+    assert "gurupawan/nl2sh-training-checkpoints" in full_source
+    assert "resolve_hf_token" in full_source
+    assert not re.search(r"\bhf_[A-Za-z0-9]{20,}\b", full_source)  # no hardcoded HF token
+
+    # Verify Cell 3 is idempotent when rerun inside repo root
+    cell3_src = "".join(nb["cells"][3]["source"])
+    assert "_is_repo_root" in cell3_src
+    assert 'Path("Training")' in cell3_src or '"Training" / "sft_config.yaml"' in cell3_src
+    assert "if _is_repo_root(cwd):" in cell3_src
+
+    # Verify Cell 4 skips resolve_hf_token() when DRY_RUN=True
+    cell4_src = "".join(nb["cells"][4]["source"])
+    assert "if DRY_RUN:" in cell4_src
+    assert "HF_TOKEN = None" in cell4_src
+    assert cell4_src.index("HF_TOKEN = None") < cell4_src.index("HF_TOKEN = resolve_hf_token()")
+
+    # Verify DRY_RUN is passed consistently to build_training_pipeline and Cell 7 adapter loader
+    cell6_src = "".join(nb["cells"][6]["source"])
+    assert "dry_run=DRY_RUN" in cell6_src
+    assert "resume=not DRY_RUN" in cell6_src
+    assert "push_to_hf=not DRY_RUN" in cell6_src
+    cell7_src = "".join(nb["cells"][7]["source"])
+    assert "resolve_run_directories(cfg, dry_run=DRY_RUN)" in cell7_src
+
+
+def test_local_checkpoint_isolation_ignores_dry_run_and_legacy(tmp_path, monkeypatch):
+    """
+    Verify:
+    1. Dry-run checkpoint exists while clean_v1 is empty -> normal run starts at step 0 (None).
+    2. Legacy checkpoint in old output_dir exists -> normal run ignores it.
+    3. clean_v1 local checkpoint exists -> normal run resumes from it without HF call.
+    4. Dry-run does not download HF checkpoints.
+    5. Dry-run and full run use different output and adapter directories.
+    """
+    import huggingface_hub
+    from Scripts.train_sft import resolve_resume_checkpoint, resolve_run_directories
+
+    cfg = SFTTrainingConfig.from_yaml("Training/sft_config.yaml")
+    cfg.output_dir = str(tmp_path / "checkpoints" / "clean_v1" / "qwen2.5-coder-3b-nl2sh-sft")
+    cfg.adapter_output_dir = str(tmp_path / "adapters" / "clean_v1" / "qwen2.5-coder-3b-nl2sh-sft")
+
+    # 5. Different directories for dry_run vs full run
+    dry_out, dry_adapter = resolve_run_directories(cfg, dry_run=True)
+    full_out, full_adapter = resolve_run_directories(cfg, dry_run=False)
+    assert dry_out != full_out
+    assert dry_adapter != full_adapter
+    assert "dry_run" in dry_out
+    assert "dry_run" in dry_adapter
+    assert "clean_v1" in full_out
+    assert "clean_v1" in full_adapter
+
+    # Create dry-run checkpoint-20 and legacy checkpoint-3400; leave clean_v1 empty
+    (Path(dry_out) / "checkpoint-20").mkdir(parents=True)
+    legacy_dir = tmp_path / "checkpoints" / "qwen2.5-coder-3b-nl2sh-sft" / "checkpoint-3400"
+    legacy_dir.mkdir(parents=True)
+
+    mock_api = MagicMock()
+    mock_api.list_repo_files.return_value = ["checkpoints/checkpoint-3400/trainer_state.json"]
+    mock_snapshot = MagicMock()
+    monkeypatch.setattr(huggingface_hub, "HfApi", MagicMock(return_value=mock_api))
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", mock_snapshot)
+
+    # 1 & 3. Normal training ignores dry-run and legacy checkpoints -> returns None (starts at step 0)
+    resumed = resolve_resume_checkpoint(cfg, dry_run=False, resume=True, token="hf_dummy")
+    assert resumed is None
+    mock_snapshot.assert_not_called()
+
+    # 4. Dry-run never downloads or resumes from HF even when resume=True is passed
+    mock_api.reset_mock()
+    dry_resumed = resolve_resume_checkpoint(cfg, dry_run=True, resume=True, token="hf_dummy")
+    assert dry_resumed is None
+    mock_api.list_repo_files.assert_not_called()
+    mock_snapshot.assert_not_called()
+
+    # 2. clean_v1 local checkpoint exists -> normal run resumes from it without calling HF
+    clean_ckpt = Path(full_out) / "checkpoint-400"
+    clean_ckpt.mkdir(parents=True)
+    resumed_clean = resolve_resume_checkpoint(cfg, dry_run=False, resume=True, token="hf_dummy")
+    assert resumed_clean == str(clean_ckpt)
+    mock_api.list_repo_files.assert_not_called()
