@@ -532,8 +532,10 @@ def test_train_sft_download_latest_hf_checkpoint(tmp_path, monkeypatch):
     from Scripts.train_sft import download_latest_hf_checkpoint
 
     fake_snapshot = tmp_path / "hf_cache"
-    (fake_snapshot / "clean_v1" / "checkpoints" / "checkpoint-600").mkdir(parents=True)
-    (fake_snapshot / "clean_v1" / "checkpoints" / "checkpoint-600" / "trainer_state.json").write_text("{}", encoding="utf-8")
+    ckpt_600 = fake_snapshot / "clean_v1" / "checkpoints" / "checkpoint-600"
+    ckpt_600.mkdir(parents=True)
+    for fname in ("trainer_state.json", "adapter_model.safetensors", "optimizer.pt", "scheduler.pt"):
+        (ckpt_600 / fname).write_text("{}", encoding="utf-8")
 
     mock_api = MagicMock()
     mock_api.list_repo_files.return_value = [
@@ -542,6 +544,8 @@ def test_train_sft_download_latest_hf_checkpoint(tmp_path, monkeypatch):
         "clean_v1/checkpoints/checkpoint-200/trainer_state.json",
         "clean_v1/checkpoints/checkpoint-600/trainer_state.json",
         "clean_v1/checkpoints/checkpoint-600/adapter_model.safetensors",
+        "clean_v1/checkpoints/checkpoint-600/optimizer.pt",
+        "clean_v1/checkpoints/checkpoint-600/scheduler.pt",
     ]
     mock_snapshot = MagicMock(return_value=str(fake_snapshot))
     monkeypatch.setattr(huggingface_hub, "HfApi", MagicMock(return_value=mock_api))
@@ -570,6 +574,7 @@ def test_upload_checkpoint_to_hf_handles_failure_safely(tmp_path, capsys):
     (ckpt_dir / "adapter_model.safetensors").write_text("weights", encoding="utf-8")
 
     failing_api = MagicMock()
+    failing_api.repo_info.return_value = MagicMock(private=True)
     failing_api.upload_folder.side_effect = RuntimeError("network timeout")
 
     ok = upload_checkpoint_to_hf(
@@ -589,6 +594,7 @@ def test_upload_checkpoint_to_hf_handles_failure_safely(tmp_path, capsys):
 
     # Success path uploads under clean_v1/checkpoints/checkpoint-200
     ok_api = MagicMock()
+    ok_api.repo_info.return_value = MagicMock(private=True)
     ok = upload_checkpoint_to_hf(
         ckpt_dir=ckpt_dir,
         repo_id="gurupawan/nl2sh-training-checkpoints",
@@ -610,6 +616,7 @@ def test_push_best_adapter_to_hf_handles_failure_safely(tmp_path, capsys):
     (adapter_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
 
     failing_api = MagicMock()
+    failing_api.repo_info.return_value = MagicMock(private=True)
     failing_api.upload_folder.side_effect = RuntimeError("503 Service Unavailable")
 
     ok = push_best_adapter_to_hf(
@@ -626,6 +633,7 @@ def test_push_best_adapter_to_hf_handles_failure_safely(tmp_path, capsys):
     assert "Local adapter preserved" in captured.err
 
     ok_api = MagicMock()
+    ok_api.repo_info.return_value = MagicMock(private=True)
     ok = push_best_adapter_to_hf(
         adapter_dir=adapter_dir,
         repo_id="gurupawan/nl2sh-training-checkpoints",
@@ -724,12 +732,115 @@ def test_local_checkpoint_isolation_ignores_dry_run_and_legacy(tmp_path, monkeyp
     mock_api.list_repo_files.assert_not_called()
     mock_snapshot.assert_not_called()
 
-    # 2. clean_v1 local checkpoint exists -> normal run resumes from it without calling HF
+    # 2. clean_v1 local complete checkpoint exists -> normal run resumes from it without calling HF
     clean_ckpt = Path(full_out) / "checkpoint-400"
     clean_ckpt.mkdir(parents=True)
+    for fname in ("trainer_state.json", "adapter_model.safetensors", "optimizer.pt", "scheduler.pt"):
+        (clean_ckpt / fname).write_text("{}", encoding="utf-8")
     resumed_clean = resolve_resume_checkpoint(cfg, dry_run=False, resume=True, token="hf_dummy")
     assert resumed_clean == str(clean_ckpt)
     mock_api.list_repo_files.assert_not_called()
+
+
+def test_strict_checkpoint_validation_skips_incomplete_and_keeps_files(tmp_path, monkeypatch, capsys):
+    """Incomplete local/remote checkpoints must be skipped without deletion; fallback to latest complete one."""
+    import huggingface_hub
+    from Scripts.train_sft import (
+        REQUIRED_CHECKPOINT_FILES,
+        download_latest_hf_checkpoint,
+        get_latest_local_checkpoint,
+    )
+
+    out_dir = tmp_path / "local_ckpts"
+    ckpt_400 = out_dir / "checkpoint-400"
+    ckpt_600 = out_dir / "checkpoint-600"
+    ckpt_400.mkdir(parents=True)
+    ckpt_600.mkdir(parents=True)
+
+    # checkpoint-400 is complete; checkpoint-600 is missing optimizer.pt & scheduler.pt
+    for fname in REQUIRED_CHECKPOINT_FILES:
+        (ckpt_400 / fname).write_text("ok", encoding="utf-8")
+    (ckpt_600 / "trainer_state.json").write_text("partial", encoding="utf-8")
+    (ckpt_600 / "adapter_model.safetensors").write_text("partial", encoding="utf-8")
+
+    selected = get_latest_local_checkpoint(out_dir)
+    assert selected == str(ckpt_400)
+    assert ckpt_600.is_dir() and (ckpt_600 / "trainer_state.json").is_file()  # never deleted
+    assert "Skipping incomplete local checkpoint" in capsys.readouterr().err
+
+    # When only incomplete local checkpoints exist, returns None
+    only_incomplete = tmp_path / "only_incomplete"
+    (only_incomplete / "checkpoint-200").mkdir(parents=True)
+    (only_incomplete / "checkpoint-200" / "trainer_state.json").write_text("{}", encoding="utf-8")
+    assert get_latest_local_checkpoint(only_incomplete) is None
+
+    # Remote: checkpoint-800 is incomplete (missing scheduler.pt), checkpoint-400 is complete
+    fake_snapshot = tmp_path / "hf_cache"
+    snap_400 = fake_snapshot / "clean_v1" / "checkpoints" / "checkpoint-400"
+    snap_400.mkdir(parents=True)
+    for fname in REQUIRED_CHECKPOINT_FILES:
+        (snap_400 / fname).write_text("ok", encoding="utf-8")
+
+    mock_api = MagicMock()
+    mock_api.list_repo_files.return_value = [
+        "clean_v1/checkpoints/checkpoint-800/trainer_state.json",
+        "clean_v1/checkpoints/checkpoint-800/adapter_model.safetensors",
+        "clean_v1/checkpoints/checkpoint-800/optimizer.pt",
+        "clean_v1/checkpoints/checkpoint-400/trainer_state.json",
+        "clean_v1/checkpoints/checkpoint-400/adapter_model.safetensors",
+        "clean_v1/checkpoints/checkpoint-400/optimizer.pt",
+        "clean_v1/checkpoints/checkpoint-400/scheduler.pt",
+    ]
+    mock_snapshot = MagicMock(return_value=str(fake_snapshot))
+    monkeypatch.setattr(huggingface_hub, "HfApi", MagicMock(return_value=mock_api))
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", mock_snapshot)
+
+    restored = download_latest_hf_checkpoint("gurupawan/nl2sh-training-checkpoints", tmp_path / "restore", token="hf_dummy")
+    assert restored is not None
+    assert Path(restored).name == "checkpoint-400"
+    assert mock_snapshot.call_args.kwargs["allow_patterns"] == ["clean_v1/checkpoints/checkpoint-400/*"]
+
+    # Remote: when all checkpoints are incomplete, returns None without downloading
+    mock_snapshot.reset_mock()
+    mock_api.list_repo_files.return_value = [
+        "clean_v1/checkpoints/checkpoint-800/trainer_state.json",
+        "clean_v1/checkpoints/checkpoint-800/adapter_model.safetensors",
+    ]
+    assert download_latest_hf_checkpoint("gurupawan/nl2sh-training-checkpoints", tmp_path / "restore2", token="hf_dummy") is None
+    mock_snapshot.assert_not_called()
+
+
+def test_hf_repo_privacy_assertion_blocks_public_or_unverified(tmp_path, capsys):
+    """Uploads must abort before upload_folder if HF repo is public or privacy cannot be verified."""
+    from Scripts.train_sft import push_best_adapter_to_hf, upload_checkpoint_to_hf
+
+    ckpt_dir = tmp_path / "checkpoint-200"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "adapter_model.safetensors").write_text("w", encoding="utf-8")
+
+    # 1. Public repository -> blocked
+    public_api = MagicMock()
+    public_api.repo_info.return_value = MagicMock(private=False)
+    assert upload_checkpoint_to_hf(ckpt_dir, "gurupawan/nl2sh-training-checkpoints", 200, "hf_dummy", hf_api=public_api) is False
+    public_api.upload_folder.assert_not_called()
+    err = capsys.readouterr().err
+    assert "public" in err or "privacy" in err
+
+    assert push_best_adapter_to_hf(ckpt_dir, "gurupawan/nl2sh-training-checkpoints", "hf_dummy", hf_api=public_api) is False
+    public_api.upload_folder.assert_not_called()
+
+    # 2. repo_info error -> blocked
+    err_api = MagicMock()
+    err_api.repo_info.side_effect = RuntimeError("404 Not Found")
+    assert upload_checkpoint_to_hf(ckpt_dir, "gurupawan/nl2sh-training-checkpoints", 200, "hf_dummy", hf_api=err_api) is False
+    err_api.upload_folder.assert_not_called()
+    assert "Cannot verify privacy" in capsys.readouterr().err
+
+    # 3. Private repository -> allowed
+    priv_api = MagicMock()
+    priv_api.repo_info.return_value = MagicMock(private=True)
+    assert upload_checkpoint_to_hf(ckpt_dir, "gurupawan/nl2sh-training-checkpoints", 200, "hf_dummy", hf_api=priv_api) is True
+    priv_api.upload_folder.assert_called_once()
 
 
 def test_collator_receives_only_tokenized_inputs_and_preserves_assistant_target():

@@ -66,14 +66,57 @@ def resolve_hf_token(explicit_token: Optional[str] = None) -> Optional[str]:
     return None
 
 
+REQUIRED_CHECKPOINT_FILES = (
+    "trainer_state.json",
+    "adapter_model.safetensors",
+    "optimizer.pt",
+    "scheduler.pt",
+)
+
+
+def is_complete_local_checkpoint(ckpt_dir: str | Path) -> bool:
+    """Return True only if ckpt_dir exists and contains all required resumable checkpoint files."""
+    p = Path(ckpt_dir)
+    return p.is_dir() and all((p / name).is_file() for name in REQUIRED_CHECKPOINT_FILES)
+
+
 def get_latest_local_checkpoint(output_dir: str | Path) -> Optional[str]:
-    """Return the path to the highest-step local checkpoint-<N> directory, if any."""
-    checkpoints = sorted(
-        glob.glob(os.path.join(str(output_dir), "checkpoint-*")),
-        key=lambda x: int(x.rsplit("-", 1)[-1]) if x.rsplit("-", 1)[-1].isdigit() else -1,
-    )
-    valid = [c for c in checkpoints if os.path.isdir(c)]
-    return valid[-1] if valid else None
+    """Return the path to the highest-step complete local checkpoint-<N> directory, if any."""
+    candidates = []
+    for path in glob.glob(os.path.join(str(output_dir), "checkpoint-*")):
+        suffix = path.rsplit("-", 1)[-1]
+        if os.path.isdir(path) and suffix.isdigit():
+            candidates.append((int(suffix), path))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _, path in candidates:
+        if is_complete_local_checkpoint(path):
+            return path
+        missing = [name for name in REQUIRED_CHECKPOINT_FILES if not (Path(path) / name).is_file()]
+        print(
+            f"[Resume] Skipping incomplete local checkpoint '{path}' (missing: {', '.join(missing)}).",
+            file=sys.stderr,
+        )
+
+    if candidates:
+        print(f"[Resume] No complete local checkpoints found in '{output_dir}'.")
+    return None
+
+
+def assert_hf_repo_private(api: Any, repo_id: str) -> None:
+    """Verify via HfApi.repo_info() that repo_id is private before uploading."""
+    try:
+        info = api.repo_info(repo_id=repo_id, repo_type="model")
+    except Exception as exc:
+        raise RuntimeError(
+            f"Cannot verify privacy of Hugging Face repository '{repo_id}': {exc}"
+        ) from exc
+
+    if getattr(info, "private", None) is not True:
+        raise PermissionError(
+            f"Refusing to upload to Hugging Face repository '{repo_id}': "
+            "repository is public or privacy could not be verified."
+        )
 
 
 def download_latest_hf_checkpoint(
@@ -84,8 +127,8 @@ def download_latest_hf_checkpoint(
 ) -> Optional[str]:
     """
     Check Hugging Face repo `repo_id` strictly within `<namespace>/checkpoints/checkpoint-<N>/`.
-    Ignores legacy checkpoints outside `<namespace>`. If found, downloads the latest checkpoint
-    into `<output_dir>/checkpoint-<N>` and returns its path.
+    Validates that all required checkpoint files exist before selecting and restoring a checkpoint.
+    Skips incomplete checkpoints and never deletes existing local checkpoints.
     """
     from huggingface_hub import HfApi, snapshot_download
 
@@ -98,42 +141,57 @@ def download_latest_hf_checkpoint(
         print(f"[Resume] Could not list HF repo '{repo_id}': {exc}")
         return None
 
-    step_pattern = re.compile(rf"^{re.escape(ckpt_prefix)}/checkpoint-(\d+)/")
-    steps_with_state = set()
-    all_steps = set()
+    step_pattern = re.compile(rf"^{re.escape(ckpt_prefix)}/checkpoint-(\d+)/(.+)$")
+    step_files: Dict[int, set[str]] = {}
     for path in remote_files:
         m = step_pattern.match(path)
         if m:
             step = int(m.group(1))
-            all_steps.add(step)
-            if path.endswith("trainer_state.json"):
-                steps_with_state.add(step)
+            rel_name = m.group(2)
+            step_files.setdefault(step, set()).add(rel_name)
 
-    candidate_steps = steps_with_state or all_steps
-    if not candidate_steps:
+    if not step_files:
         print(f"[Resume] No remote checkpoints found in '{repo_id}' under '{ckpt_prefix}/'. Starting fresh at step 0.")
         return None
 
-    latest_step = max(candidate_steps)
-    prefix = f"{ckpt_prefix}/checkpoint-{latest_step}"
-    print(f"[Resume] Downloading latest HF checkpoint '{prefix}' from '{repo_id}'...")
+    for step in sorted(step_files.keys(), reverse=True):
+        files = step_files[step]
+        missing = [req for req in REQUIRED_CHECKPOINT_FILES if req not in files]
+        if missing:
+            print(
+                f"[Resume] Skipping incomplete remote checkpoint '{ckpt_prefix}/checkpoint-{step}' "
+                f"(missing: {', '.join(missing)}).",
+                file=sys.stderr,
+            )
+            continue
 
-    downloaded_root = Path(
-        snapshot_download(
-            repo_id=repo_id,
-            repo_type="model",
-            token=token,
-            allow_patterns=[f"{prefix}/*"],
+        prefix = f"{ckpt_prefix}/checkpoint-{step}"
+        print(f"[Resume] Downloading latest complete HF checkpoint '{prefix}' from '{repo_id}'...")
+
+        downloaded_root = Path(
+            snapshot_download(
+                repo_id=repo_id,
+                repo_type="model",
+                token=token,
+                allow_patterns=[f"{prefix}/*"],
+            )
         )
-    )
-    src_dir = downloaded_root / Path(prefix)
-    dest_dir = Path(output_dir) / f"checkpoint-{latest_step}"
-    dest_dir.parent.mkdir(parents=True, exist_ok=True)
-    if dest_dir.exists():
-        shutil.rmtree(dest_dir)
-    shutil.copytree(src_dir, dest_dir)
-    print(f"[Resume] Restored checkpoint to {dest_dir}")
-    return str(dest_dir)
+        src_dir = downloaded_root / Path(prefix)
+        if not is_complete_local_checkpoint(src_dir):
+            print(
+                f"[Resume] Downloaded checkpoint '{src_dir}' failed completeness validation. Skipping.",
+                file=sys.stderr,
+            )
+            continue
+
+        dest_dir = Path(output_dir) / f"checkpoint-{step}"
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_dir, dest_dir, dirs_exist_ok=True)
+        print(f"[Resume] Restored complete checkpoint to {dest_dir}")
+        return str(dest_dir)
+
+    print(f"[Resume] No complete remote checkpoints found in '{repo_id}' under '{ckpt_prefix}/'. Starting fresh at step 0.")
+    return None
 
 
 def upload_checkpoint_to_hf(
@@ -145,8 +203,8 @@ def upload_checkpoint_to_hf(
     hf_api: Any = None,
 ) -> bool:
     """
-    Upload a periodic local checkpoint to `<namespace>/checkpoints/checkpoint-<step>`.
-    Transient upload failures are logged clearly without aborting training or deleting the local checkpoint.
+    Upload a periodic local checkpoint to `<namespace>/checkpoints/checkpoint-<step>` after verifying repo privacy.
+    Transient upload or privacy-check failures are logged clearly without aborting training or deleting local files.
     """
     from huggingface_hub import HfApi
 
@@ -154,6 +212,7 @@ def upload_checkpoint_to_hf(
     remote_path = f"{ns}/checkpoints/checkpoint-{step}" if ns else f"checkpoints/checkpoint-{step}"
     api = hf_api if hf_api is not None else HfApi(token=token)
     try:
+        assert_hf_repo_private(api, repo_id)
         api.upload_folder(
             folder_path=str(ckpt_dir),
             repo_id=repo_id,
@@ -181,8 +240,8 @@ def push_best_adapter_to_hf(
     hf_api: Any = None,
 ) -> bool:
     """
-    Upload the final best LoRA adapter directory to `<namespace>/best_adapter`.
-    Logs upload failures clearly while preserving the saved local adapter.
+    Upload the final best LoRA adapter directory to `<namespace>/best_adapter` after verifying repo privacy.
+    Logs failures clearly while preserving the saved local adapter.
     """
     from huggingface_hub import HfApi
 
@@ -190,6 +249,7 @@ def push_best_adapter_to_hf(
     target_path = path_in_repo or (f"{ns}/best_adapter" if ns else "best_adapter")
     api = hf_api if hf_api is not None else HfApi(token=token)
     try:
+        assert_hf_repo_private(api, repo_id)
         api.upload_folder(
             folder_path=str(adapter_dir),
             repo_id=repo_id,
